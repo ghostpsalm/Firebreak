@@ -61,6 +61,9 @@ struct Args {
     rules_filter: cli::RulesFilter,
     /// `--json` on `status`, `rules` or `report`.
     json: bool,
+    /// The word `report`, as opposed to `--no-ui`. Both set `no_ui`, but
+    /// only the new spelling promises the run cannot change the host.
+    report_cmd: bool,
 }
 
 fn parse_args() -> Args {
@@ -88,6 +91,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
         rules: false,
         rules_filter: cli::RulesFilter::default(),
         json: false,
+        report_cmd: false,
         no_telemetry: false,
     };
     let mut it = args_iter.peekable();
@@ -121,7 +125,11 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     None
                 });
             }
-            "--no-ui" | "report" => args.no_ui = true,
+            "--no-ui" => args.no_ui = true,
+            "report" => {
+                args.no_ui = true;
+                args.report_cmd = true;
+            }
             "--dump-filters" => args.dump_filters = true,
             "--export-support" => args.export_support = true,
             "--ui-preview" => args.ui_preview = true,
@@ -325,10 +333,14 @@ fn check_combination(args: &Args) -> Result<(), String> {
     .iter()
     .filter(|b| **b)
     .count();
-    let strict = [args.status, args.rules, report && args.json]
-        .iter()
-        .filter(|b| **b)
-        .count();
+    let strict = [
+        args.status,
+        args.rules,
+        report && (args.json || args.report_cmd),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
     if strict > 0
         && (other_modes > 0
             || [args.status, args.rules, report]
@@ -337,7 +349,7 @@ fn check_combination(args: &Args) -> Result<(), String> {
                 .count()
                 > 1)
     {
-        return Err("status, rules and report --json must be given on their own".into());
+        return Err("status, rules and report must be given on their own".into());
     }
     Ok(())
 }
@@ -803,9 +815,18 @@ fn windows_status(db_path: &std::path::Path) -> cli::Status {
         // auditing and deleted by --restore-audit. `collection_stopped` is
         // written by the window's Stop and cleared by the next enable.
         // Together: "we turned it on, and nothing of ours turned it off".
-        enabled_by_firebreak: meta("prior_audit_success").is_some()
-            && meta("collection_stopped").is_none(),
+        enabled_by_firebreak: enabled_by_firebreak(
+            meta("prior_audit_success").is_some(),
+            meta("collection_stopped").is_some(),
+        ),
     }
+}
+
+/// Whether collection is on because Firebreak turned it on and nothing of
+/// Firebreak's has turned it off since. `status` uses it to tell "something
+/// else switched auditing off" (Group Policy, most likely) from our own Stop.
+fn enabled_by_firebreak(prior_recorded: bool, stopped_by_us: bool) -> bool {
+    prior_recorded && !stopped_by_us
 }
 
 /// Everything the Windows report path may ask of the host. It has no way to
@@ -1340,6 +1361,27 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&off.stdout).expect("stdout is JSON");
         assert_eq!(v["collecting"], false);
         assert_eq!(off.exit_code, crate::cli::EXIT_NOT_COLLECTING);
+    }
+
+    #[test]
+    fn our_own_stop_is_not_blamed_on_group_policy() {
+        assert!(super::enabled_by_firebreak(true, false), "ours, still on");
+        assert!(
+            !super::enabled_by_firebreak(true, true),
+            "ours, stopped by us"
+        );
+        assert!(!super::enabled_by_firebreak(false, false), "never ours");
+    }
+
+    #[test]
+    fn the_report_word_is_as_strict_as_status_and_rules() {
+        let mut a = parse(&["report"]);
+        a.enable_only = true;
+        assert!(super::check_combination(&a).is_err(), "report enable");
+        let mut b = parse(&["report"]);
+        b.reset = true;
+        assert!(super::check_combination(&b).is_err(), "report --reset");
+        assert!(super::check_combination(&parse(&["report"])).is_ok());
     }
 
     #[test]
