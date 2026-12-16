@@ -620,7 +620,11 @@ fn dump_filters() -> Result<()> {
     for f in &filters {
         println!(
             "{}\t{}\t{}\t{}\t{}",
-            f.filter_id, f.name, f.provider_context_key, f.provider_data_utf16, f.provider_data_hex
+            f.filter_id,
+            f.name,
+            f.provider_context_key,
+            printable_or_blank(&f.provider_data_utf16),
+            f.provider_data_hex
         );
     }
     eprintln!(
@@ -628,6 +632,20 @@ fn dump_filters() -> Result<()> {
         filters.len()
     );
     Ok(())
+}
+
+/// The dump's utf16 column, shown only when it reads as text (#30). Most
+/// filters carry binary provider data, and reinterpreting those bytes as
+/// UTF-16 yields plausible-looking letters (`04 02` is `Ȅ`), so "no control
+/// characters" is not enough. The test is printable ASCII, which is what a
+/// rule-id string is. Anything else is blanked here and still shown, losslessly,
+/// in the hex column. Display only: `filter_map` matches on the real field.
+fn printable_or_blank(s: &str) -> &str {
+    if s.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        s
+    } else {
+        ""
+    }
 }
 
 /// Text report for a counter-based backend. Unused, used and unmeasurable
@@ -929,7 +947,21 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args_from;
+    use super::{parse_args_from, printable_or_blank};
+
+    #[test]
+    fn dump_blanks_binary_provider_data_but_keeps_text() {
+        // binary data reinterpreted as UTF-16, as seen on scUTL01
+        assert_eq!(printable_or_blank("\u{0204}\u{0002}"), "");
+        assert_eq!(printable_or_blank("\u{0180}\u{0001}"), "");
+        // a rule-id string survives whole
+        assert_eq!(
+            printable_or_blank("{2C5D8F41-9B0A-4E77-A1C3-6F2B90D4E815}"),
+            "{2C5D8F41-9B0A-4E77-A1C3-6F2B90D4E815}"
+        );
+        assert_eq!(printable_or_blank("CoreNet DHCP-In"), "CoreNet DHCP-In");
+        assert_eq!(printable_or_blank(""), "");
+    }
 
     fn parse(argv: &[&str]) -> super::Args {
         parse_args_from(argv.iter().map(|s| (*s).to_string()))
