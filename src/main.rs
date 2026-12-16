@@ -171,8 +171,9 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20                   Collected usage data is left untouched.\n\n\
                      ANALYSIS:\n\
                      \x20 --no-ui           ingest new events and print a text report to the\n\
-                     \x20                   terminal instead of opening the UI. Never modifies\n\
-                     \x20                   firewall rules.\n\
+                     \x20                   terminal instead of opening the UI. Changes neither\n\
+                     \x20                   firewall rules nor the audit policy: if auditing is\n\
+                     \x20                   off it says so, reports what exists, and exits 3.\n\
                      \x20 --reset           clear collected usage and the ingestion checkpoint;\n\
                      \x20                   the next run re-scans the whole Security log.\n\
                      \x20 --db <path>       database path\n\
@@ -586,25 +587,44 @@ fn run_windows(args: Args) -> Result<()> {
         return Ok(());
     }
     if args.no_ui {
-        if !pipeline::audit_enabled()? {
-            pipeline::enable_collection(&args.db_path, &|s: &str| println!("{s}"))?;
-            println!(
-                "Auditing was not enabled — collection starts now; there is no retroactive \
-                 data. Run again later to analyze."
-            );
-            return Ok(());
+        // A report never changes the host (#31). It used to switch auditing
+        // on when it found it off, which on a busy server starts a
+        // high-volume Security-log stream as a side effect of "print me a
+        // report". Enabling is --enable-only's job, done on purpose.
+        let enabled = pipeline::audit_enabled()?;
+        if let Some(notice) = audit_off_notice(enabled) {
+            eprintln!("{notice}");
         }
         let result = pipeline::analyze(&args.db_path, &|s: &str| println!("{s}"))?;
         println!(
             "Ingested {} events ({} unattributed to a rule).",
             result.ctx.events_processed, result.ctx.unmatched_events
         );
-        return print_text_report(&result);
+        print_text_report(&result)?;
+        if !enabled {
+            std::process::exit(EXIT_NOT_COLLECTING);
+        }
+        return Ok(());
     }
 
     // default: boot straight to the window; audit detection / enablement /
     // analysis run on background workers inside the app
     ui::run_live(args.db_path)
+}
+
+/// Exit status of a report run on a host that is not collecting, so a
+/// script can tell "here is the report" from "this report cannot grow".
+const EXIT_NOT_COLLECTING: i32 = 3;
+
+/// What `--no-ui` says before reporting when connection auditing is off.
+/// It names the command that turns auditing on and does not run it (#31).
+fn audit_off_notice(audit_enabled: bool) -> Option<String> {
+    (!audit_enabled).then(|| {
+        "Connection auditing is OFF, so no new events are being recorded. The report \
+         below covers only what was collected before.\nTo start collecting: \
+         firebreak --enable-only   (undo later with --restore-audit)"
+            .to_string()
+    })
 }
 
 /// Put the host's audit configuration back to what was recorded before
@@ -947,7 +967,7 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args_from, printable_or_blank};
+    use super::{audit_off_notice, parse_args_from, printable_or_blank};
 
     #[test]
     fn dump_blanks_binary_provider_data_but_keeps_text() {
@@ -961,6 +981,24 @@ mod tests {
         );
         assert_eq!(printable_or_blank("CoreNet DHCP-In"), "CoreNet DHCP-In");
         assert_eq!(printable_or_blank(""), "");
+    }
+
+    #[test]
+    fn report_on_a_host_not_collecting_points_at_enable_and_does_not_enable() {
+        let n = audit_off_notice(false).expect("auditing off must be said, not fixed silently");
+        assert!(
+            n.contains("--enable-only"),
+            "names the command that enables: {n}"
+        );
+        assert!(
+            n.contains("--restore-audit"),
+            "and the one that undoes it: {n}"
+        );
+        assert_eq!(
+            audit_off_notice(true),
+            None,
+            "nothing to say when collecting"
+        );
     }
 
     fn parse(argv: &[&str]) -> super::Args {
