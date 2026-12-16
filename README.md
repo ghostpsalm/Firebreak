@@ -79,10 +79,36 @@ on background workers:
    report. Ingestion is a single transaction: a crash rolls back cleanly and
    the rerun cannot double-count.
 
-Headless flags (attach to the launching terminal): `--enable-only`, `--no-ui`
-(text report), `--dump-filters` (diagnostics), `--restore-audit` (revert audit
-policy + log size to the recorded pre-Firebreak state), `--ui-preview`
-(mock-data UI), `--db <path>`.
+### Command line
+
+The same executable is a scriptable CLI on both platforms. It behaves like any
+console program: the shell waits for it, `>` and pipes capture its output, and
+its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (root
+on Linux).
+
+```
+firebreak status [--json]                  collecting? since when? where is the data?
+firebreak rules  [--unused] [--direction in|out] [--enabled] [--json]
+firebreak report [--json]                  the full report (= --no-ui)
+firebreak enable                           start collecting (= --enable-only)
+firebreak restore                          undo it (= --restore-audit)
+firebreak collect [path]                   write an audit bundle (= --collect)
+firebreak review <bundle>                  print a bundle's report
+```
+
+- Only `enable` and `restore` change the host. `report` no longer switches
+  auditing on when it finds it off: it says so and exits 3.
+- No command edits a firewall rule. That is done only from the window.
+- `rules` prints `?` for a rule that could not be measured, and `--json` gives
+  `null`. Neither is ever `0`: zero means measured and never matched.
+- Each rule in `--json` has these fields: `name`, `display_name`, `direction`,
+  `action`, `enabled`, `scope`, `source`, `hits`, `allow`, `block`, `last_seen`.
+- Exit codes: `0` ok, `1` error, `2` bad usage, `3` `status`/`report` on a host
+  that is not collecting.
+- Progress goes to stderr, so stdout carries only the answer.
+
+Other flags: `--dump-filters` (diagnostics), `--ui-preview` (mock-data UI),
+`--db <path>`.
 
 ## Audit another PC (offline)
 

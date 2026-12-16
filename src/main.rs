@@ -1,6 +1,7 @@
 mod app_identity;
 mod audit_control;
 mod baseline_checks;
+mod cli;
 mod collect;
 mod console;
 mod default_policy;
@@ -53,6 +54,13 @@ struct Args {
     /// `--no-telemetry`: suppress the ping for this run only, without
     /// changing the stored answer.
     no_telemetry: bool,
+    /// `status`: collection state, with an exit code to match.
+    status: bool,
+    /// `rules`, and its filters.
+    rules: bool,
+    rules_filter: cli::RulesFilter,
+    /// `--json` on `status`, `rules` or `report`.
+    json: bool,
 }
 
 fn parse_args() -> Args {
@@ -76,13 +84,32 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
         review: None,
         db_path: store::default_db_path(),
         telemetry: None,
+        status: false,
+        rules: false,
+        rules_filter: cli::RulesFilter::default(),
+        json: false,
         no_telemetry: false,
     };
     let mut it = args_iter.peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--enable-only" => args.enable_only = true,
-            "--collect" => {
+            // Commands (#32). Most are names for the long-standing flags, and
+            // both spellings stay valid so nothing that scripts the flags
+            // breaks.
+            "status" => args.status = true,
+            "rules" => args.rules = true,
+            "--json" => args.json = true,
+            "--unused" => args.rules_filter.unused = true,
+            "--enabled" => args.rules_filter.enabled = true,
+            "--direction" => match it.next().as_deref().and_then(cli::Direction::parse) {
+                Some(d) => args.rules_filter.direction = Some(d),
+                None => {
+                    eprintln!("--direction takes in or out");
+                    std::process::exit(2);
+                }
+            },
+            "--enable-only" | "enable" => args.enable_only = true,
+            "--collect" | "collect" => {
                 // optional path; default lands on the Desktop. Only consume
                 // the next token as the path if it isn't itself a flag —
                 // `--collect --enable-only` must leave --enable-only for the
@@ -94,17 +121,22 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     None
                 });
             }
-            "--no-ui" => args.no_ui = true,
+            "--no-ui" | "report" => args.no_ui = true,
             "--dump-filters" => args.dump_filters = true,
             "--export-support" => args.export_support = true,
             "--ui-preview" => args.ui_preview = true,
-            "--restore-audit" => args.restore_audit = true,
+            "--restore-audit" | "restore" => args.restore_audit = true,
             "--update" => args.update = true,
             "--check-update" => args.check_update = true,
             "--install-desktop" => args.install_desktop = true,
             "--uninstall-desktop" => args.uninstall_desktop = true,
-            "--review" => match it.peek().filter(|p| !p.starts_with("--")) {
-                Some(_) => args.review = it.next().map(Into::into),
+            // `review <bundle>` is the CLI form, so it prints rather than
+            // opening a window; `--review <bundle>` keeps its old meaning.
+            "--review" | "review" => match it.peek().filter(|p| !p.starts_with("--")) {
+                Some(_) => {
+                    args.no_ui |= a == "review";
+                    args.review = it.next().map(Into::into);
+                }
                 None => {
                     eprintln!("--review requires the path to a bundle (.zip)");
                     std::process::exit(2);
@@ -133,7 +165,24 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     "Firebreak — Observe first. Enforce with confidence.\n\
                      Firewall rule-usage auditor for Windows and Linux.\n\n\
                      USAGE:\n\
-                     \x20 firebreak [OPTIONS]\n\n\
+                     \x20 firebreak                 open the window\n\
+                     \x20 firebreak <COMMAND> [OPTIONS]\n\n\
+                     COMMANDS (both platforms; each also has its older flag spelling):\n\
+                     \x20 status [--json]           is this host collecting, since when, and\n\
+                     \x20                           where the data lives. Reads only.\n\
+                     \x20 rules [--unused] [--direction in|out] [--enabled] [--json]\n\
+                     \x20                           one rule per line with its hits; ? = could\n\
+                     \x20                           not be measured, which is not zero. --unused\n\
+                     \x20                           is the report's disable-candidate list.\n\
+                     \x20 report [--json]           the full text report      (= --no-ui)\n\
+                     \x20 enable                    start collecting          (= --enable-only)\n\
+                     \x20 restore                   undo enable               (= --restore-audit)\n\
+                     \x20 collect [path]            write an audit bundle     (= --collect)\n\
+                     \x20 review <bundle>           print a bundle's report   (= --review --no-ui)\n\
+                     \x20 Only enable and restore change the host, and no command edits a\n\
+                     \x20 firewall rule. Progress goes to stderr; stdout is the answer.\n\
+                     \x20 Exit codes: 0 ok, 1 error, 2 bad usage, 3 status/report on a host\n\
+                     \x20 that is not collecting.\n\n\
                      ON LINUX: runs as root and opens the same window as Windows;\n\
                      \x20 --no-ui prints the rule-usage report and exits instead.\n\
                      \x20 ufw       the kernel already counts every rule, so there is nothing\n\
@@ -235,7 +284,33 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
             }
         }
     }
+    if let Err(msg) = check_combination(&args) {
+        eprintln!("{msg} (see --help)");
+        std::process::exit(2);
+    }
     args
+}
+
+/// Options that only make sense together are refused when they appear
+/// apart, instead of being ignored. A script that asked for JSON and got
+/// prose, or asked for `--unused` and got every rule, would read the wrong
+/// answer without noticing.
+fn check_combination(args: &Args) -> Result<(), String> {
+    if args.rules_filter != cli::RulesFilter::default() && !args.rules {
+        return Err("--unused, --enabled and --direction filter `rules`".into());
+    }
+    let report = args.no_ui && args.review.is_none();
+    if args.json && !(args.status || args.rules || report) {
+        return Err("--json applies to status, rules and report".into());
+    }
+    let commands = [args.status, args.rules, report]
+        .iter()
+        .filter(|b| **b)
+        .count();
+    if commands > 1 {
+        return Err("give one of status, rules or report".into());
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -306,6 +381,14 @@ fn main() -> Result<()> {
         }
         if let Some(backend) = linux::detect()? {
             return run_linux(&args, backend);
+        }
+        // The fall-through below is the Windows flow. For a command that
+        // describes this host, reporting from it would answer about a
+        // backend that is not here.
+        if args.status || args.rules || args.no_ui {
+            bail!(
+                "no supported firewall backend (ufw, firewalld or nftables) is active on this host"
+            );
         }
         eprintln!(
             "No supported Linux firewall backend is active (Firebreak supports ufw and \
@@ -505,6 +588,31 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
         return Ok(());
     }
 
+    if args.status {
+        let status = cli::Status {
+            version: env!("CARGO_PKG_VERSION"),
+            platform: "linux",
+            backend: backend.label().into(),
+            collecting: Some(linux::collection_active(backend)),
+            db_path: args.db_path.display().to_string(),
+            ..Default::default()
+        };
+        return finish_status(&status, args.json);
+    }
+    if args.rules {
+        let result = linux::bridge::analyze(&args.db_path, &progress)?;
+        return print_rules(&result, args);
+    }
+    if args.no_ui && args.json {
+        let result = linux::bridge::analyze(&args.db_path, &progress)?;
+        let collecting = linux::collection_active(backend);
+        print_json(&cli::report_json(&result, collecting))?;
+        if !collecting {
+            std::process::exit(cli::EXIT_NOT_COLLECTING);
+        }
+        return Ok(());
+    }
+
     let store = Store::open(&args.db_path)?;
     if args.reset {
         store.reset_counter_state()?;
@@ -516,6 +624,9 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
         let (report, next) = linux::analyze(backend, &prior)?;
         store.save_counter_state(&next)?;
         print_linux_report(backend, &report);
+        if !linux::collection_active(backend) {
+            std::process::exit(cli::EXIT_NOT_COLLECTING);
+        }
         return Ok(());
     }
 
@@ -548,6 +659,14 @@ fn run_windows(args: Args) -> Result<()> {
     // calling that "wfp" would be a lie in the data.
     let _ping = start_ping(&args, if cfg!(windows) { "wfp" } else { "none" });
 
+    if args.status {
+        let status = windows_status(&args.db_path);
+        return finish_status(&status, args.json);
+    }
+    if args.rules {
+        let result = pipeline::analyze(&args.db_path, &progress)?;
+        return print_rules(&result, &args);
+    }
     if args.dump_filters {
         return dump_filters();
     }
@@ -595,14 +714,20 @@ fn run_windows(args: Args) -> Result<()> {
         if let Some(notice) = audit_off_notice(enabled) {
             eprintln!("{notice}");
         }
-        let result = pipeline::analyze(&args.db_path, &|s: &str| println!("{s}"))?;
-        println!(
-            "Ingested {} events ({} unattributed to a rule).",
-            result.ctx.events_processed, result.ctx.unmatched_events
-        );
-        print_text_report(&result)?;
+        // Progress goes to stderr so stdout is only the report, which is
+        // what a pipe or `--json` consumer wants.
+        let result = pipeline::analyze(&args.db_path, &progress)?;
+        if args.json {
+            print_json(&cli::report_json(&result, enabled))?;
+        } else {
+            println!(
+                "Ingested {} events ({} unattributed to a rule).",
+                result.ctx.events_processed, result.ctx.unmatched_events
+            );
+            print_text_report(&result)?;
+        }
         if !enabled {
-            std::process::exit(EXIT_NOT_COLLECTING);
+            std::process::exit(cli::EXIT_NOT_COLLECTING);
         }
         return Ok(());
     }
@@ -612,9 +737,58 @@ fn run_windows(args: Args) -> Result<()> {
     ui::run_live(args.db_path)
 }
 
-/// Exit status of a report run on a host that is not collecting, so a
-/// script can tell "here is the report" from "this report cannot grow".
-const EXIT_NOT_COLLECTING: i32 = 3;
+/// Progress for a CLI run, kept off stdout so stdout carries only the answer.
+fn progress(s: &str) {
+    eprintln!("{s}");
+}
+
+fn print_json(v: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// Print `status` and exit with its code: 0 only when definitely collecting.
+fn finish_status(status: &cli::Status, json: bool) -> Result<()> {
+    if json {
+        print_json(&status.json())?;
+    } else {
+        print!("{}", status.text());
+    }
+    match status.exit_code() {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
+fn print_rules(result: &pipeline::AnalysisResult, args: &Args) -> Result<()> {
+    if args.json {
+        print_json(&cli::rules_json(&result.rows, &args.rules_filter))
+    } else {
+        print!("{}", cli::rules_text(&result.rows, &args.rules_filter));
+        Ok(())
+    }
+}
+
+/// `status` on Windows. Every read is cheap: one audit-policy query and the
+/// store's metadata. Nothing is ingested, so it answers in well under a
+/// second even on a host with a large Security log.
+fn windows_status(db_path: &std::path::Path) -> cli::Status {
+    let store = Store::open(db_path).ok();
+    let meta = |k: &str| store.as_ref().and_then(|s| s.get_meta(k).ok().flatten());
+    cli::Status {
+        version: env!("CARGO_PKG_VERSION"),
+        platform: "windows",
+        backend: "wfp".into(),
+        collecting: pipeline::audit_enabled().ok(),
+        collection_started: meta("collection_started"),
+        last_ingest: meta("last_ingest"),
+        db_path: db_path.display().to_string(),
+        // Recorded when Firebreak first enables auditing and deleted by
+        // --restore-audit, so its presence means "we turned it on and have
+        // not turned it back".
+        enabled_by_firebreak: meta("prior_audit_success").is_some(),
+    }
+}
 
 /// What `--no-ui` says before reporting when connection auditing is off.
 /// It names the command that turns auditing on and does not run it (#31).
@@ -1003,6 +1177,74 @@ mod tests {
 
     fn parse(argv: &[&str]) -> super::Args {
         parse_args_from(argv.iter().map(|s| (*s).to_string()))
+    }
+
+    /// As `parse`, but returns the combination check instead of exiting, so
+    /// a refusal is assertable.
+    fn check(argv: &[&str]) -> Result<(), String> {
+        let mut args = parse(&[]);
+        for a in argv {
+            match *a {
+                "status" => args.status = true,
+                "rules" => args.rules = true,
+                "report" => args.no_ui = true,
+                "--json" => args.json = true,
+                "--unused" => args.rules_filter.unused = true,
+                "review" => {
+                    args.no_ui = true;
+                    args.review = Some("b.zip".into());
+                }
+                other => panic!("check() does not model {other}"),
+            }
+        }
+        super::check_combination(&args)
+    }
+
+    #[test]
+    fn commands_are_names_for_the_existing_flags() {
+        assert!(parse(&["enable"]).enable_only);
+        assert!(parse(&["restore"]).restore_audit);
+        assert!(parse(&["report"]).no_ui);
+        assert_eq!(
+            parse(&["collect", "out.zip"]).collect,
+            Some(Some("out.zip".into()))
+        );
+        let r = parse(&["review", "b.zip"]);
+        assert_eq!(r.review, Some("b.zip".into()));
+        assert!(r.no_ui, "the command form of review prints");
+        assert!(
+            !parse(&["--review", "b.zip"]).no_ui,
+            "the flag form still opens a window"
+        );
+    }
+
+    #[test]
+    fn rules_takes_filters_before_or_after_it() {
+        let a = parse(&["rules", "--unused", "--direction", "in", "--json"]);
+        assert!(a.rules && a.json && a.rules_filter.unused);
+        assert_eq!(a.rules_filter.direction, Some(crate::cli::Direction::In));
+        let b = parse(&["--enabled", "rules"]);
+        assert!(b.rules && b.rules_filter.enabled);
+    }
+
+    #[test]
+    fn options_that_need_a_command_are_refused_without_it() {
+        assert!(
+            check(&["--unused"]).is_err(),
+            "a filter with nothing to filter"
+        );
+        assert!(check(&["--json"]).is_err(), "json on the window");
+        assert!(
+            check(&["review", "--json"]).is_err(),
+            "review has no json form"
+        );
+        assert!(
+            check(&["status", "rules"]).is_err(),
+            "one command at a time"
+        );
+        assert!(check(&["status", "--json"]).is_ok());
+        assert!(check(&["rules", "--unused", "--json"]).is_ok());
+        assert!(check(&["report", "--json"]).is_ok());
     }
 
     #[test]
