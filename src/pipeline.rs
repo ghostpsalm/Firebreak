@@ -397,11 +397,13 @@ fn import_events(
 /// UI's Stop button. Collected evidence is left alone — this stops new
 /// evidence accruing, it does not discard what was gathered.
 #[cfg(not(target_os = "linux"))]
-pub fn stop_collection(_db_path: &Path) -> Result<String> {
+pub fn stop_collection(db_path: &Path) -> Result<String> {
     audit_control::set_auditing(audit_control::AuditState {
         success: false,
         failure: false,
     })?;
+    // So `status` can tell our own Stop from Group Policy undoing our enable.
+    Store::open(db_path)?.set_meta("collection_stopped", &now_iso())?;
     Ok("Connection auditing turned off. Collected evidence is kept.".into())
 }
 
@@ -418,6 +420,7 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
         progress("Enabling Filtering Platform Connection auditing…");
         audit_control::enable_auditing()?;
     }
+    store.delete_meta("collection_stopped")?;
     match audit_control::security_log_max_bytes() {
         Ok(current) => {
             if current < audit_control::DEFAULT_SECURITY_LOG_BYTES {

@@ -303,12 +303,41 @@ fn check_combination(args: &Args) -> Result<(), String> {
     if args.json && !(args.status || args.rules || report) {
         return Err("--json applies to status, rules and report".into());
     }
-    let commands = [args.status, args.rules, report]
+    // `status` and `rules` are read-only by promise, and `--json` promises
+    // that stdout is one JSON document. Either promise breaks if another mode
+    // rides along: on Linux `status --json enable` would enable collection,
+    // print prose and exit 0. The old flags keep their old tolerance of
+    // being combined (`--enable-only --no-ui` still just enables), so
+    // scripts written against them do not start failing.
+    let other_modes = [
+        args.enable_only,
+        args.restore_audit,
+        args.collect.is_some(),
+        args.reset,
+        args.review.is_some(),
+        args.dump_filters,
+        args.export_support,
+        args.update || args.check_update,
+        args.telemetry.is_some(),
+        args.install_desktop || args.uninstall_desktop,
+        args.ui_preview,
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    let strict = [args.status, args.rules, report && args.json]
         .iter()
         .filter(|b| **b)
         .count();
-    if commands > 1 {
-        return Err("give one of status, rules or report".into());
+    if strict > 0
+        && (other_modes > 0
+            || [args.status, args.rules, report]
+                .iter()
+                .filter(|b| **b)
+                .count()
+                > 1)
+    {
+        return Err("status, rules and report --json must be given on their own".into());
     }
     Ok(())
 }
@@ -603,20 +632,20 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
         let result = linux::bridge::analyze(&args.db_path, &progress)?;
         return print_rules(&result, args);
     }
+    let store = Store::open(&args.db_path)?;
+    if args.reset {
+        store.reset_counter_state()?;
+        println!("Cleared collected rule usage. Counting restarts from the next run.");
+        return Ok(());
+    }
     if args.no_ui && args.json {
+        drop(store);
         let result = linux::bridge::analyze(&args.db_path, &progress)?;
         let collecting = linux::collection_active(backend);
         print_json(&cli::report_json(&result, collecting))?;
         if !collecting {
             std::process::exit(cli::EXIT_NOT_COLLECTING);
         }
-        return Ok(());
-    }
-
-    let store = Store::open(&args.db_path)?;
-    if args.reset {
-        store.reset_counter_state()?;
-        println!("Cleared collected rule usage. Counting restarts from the next run.");
         return Ok(());
     }
     if args.no_ui {
@@ -710,24 +739,11 @@ fn run_windows(args: Args) -> Result<()> {
         // on when it found it off, which on a busy server starts a
         // high-volume Security-log stream as a side effect of "print me a
         // report". Enabling is --enable-only's job, done on purpose.
-        let enabled = pipeline::audit_enabled()?;
-        if let Some(notice) = audit_off_notice(enabled) {
-            eprintln!("{notice}");
-        }
-        // Progress goes to stderr so stdout is only the report, which is
-        // what a pipe or `--json` consumer wants.
-        let result = pipeline::analyze(&args.db_path, &progress)?;
-        if args.json {
-            print_json(&cli::report_json(&result, enabled))?;
-        } else {
-            println!(
-                "Ingested {} events ({} unattributed to a rule).",
-                result.ctx.events_processed, result.ctx.unmatched_events
-            );
-            print_text_report(&result)?;
-        }
-        if !enabled {
-            std::process::exit(cli::EXIT_NOT_COLLECTING);
+        let out = windows_report(&LiveReportSource(&args.db_path), args.json)?;
+        eprint!("{}", out.stderr);
+        print!("{}", out.stdout);
+        if out.exit_code != 0 {
+            std::process::exit(out.exit_code);
         }
         return Ok(());
     }
@@ -783,11 +799,68 @@ fn windows_status(db_path: &std::path::Path) -> cli::Status {
         collection_started: meta("collection_started"),
         last_ingest: meta("last_ingest"),
         db_path: db_path.display().to_string(),
-        // Recorded when Firebreak first enables auditing and deleted by
-        // --restore-audit, so its presence means "we turned it on and have
-        // not turned it back".
-        enabled_by_firebreak: meta("prior_audit_success").is_some(),
+        // `prior_audit_success` is recorded when Firebreak first enables
+        // auditing and deleted by --restore-audit. `collection_stopped` is
+        // written by the window's Stop and cleared by the next enable.
+        // Together: "we turned it on, and nothing of ours turned it off".
+        enabled_by_firebreak: meta("prior_audit_success").is_some()
+            && meta("collection_stopped").is_none(),
     }
+}
+
+/// Everything the Windows report path may ask of the host. It has no way to
+/// enable anything: a report reads, and enabling is `enable`'s job (#31).
+trait ReportSource {
+    fn audit_enabled(&self) -> Result<bool>;
+    fn analyze(&self) -> Result<pipeline::AnalysisResult>;
+}
+
+struct LiveReportSource<'a>(&'a std::path::Path);
+
+impl ReportSource for LiveReportSource<'_> {
+    fn audit_enabled(&self) -> Result<bool> {
+        pipeline::audit_enabled()
+    }
+    fn analyze(&self) -> Result<pipeline::AnalysisResult> {
+        // Progress goes to stderr so stdout is only the report, which is
+        // what a pipe or `--json` consumer wants.
+        pipeline::analyze(self.0, &progress)
+    }
+}
+
+/// What a report run prints, and the status it exits with.
+struct ReportOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
+
+/// The Windows report path, as a decision over its inputs: whatever the
+/// audit state, report what exists. If auditing is off, say so on stderr,
+/// name the command that enables it, and exit 3.
+fn windows_report(src: &dyn ReportSource, json: bool) -> Result<ReportOutput> {
+    let enabled = src.audit_enabled()?;
+    let result = src.analyze()?;
+    let stdout = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&cli::report_json(&result, enabled))?
+        )
+    } else {
+        format!(
+            "Ingested {} events ({} unattributed to a rule).\n{}",
+            result.ctx.events_processed,
+            result.ctx.unmatched_events,
+            wfp_report_text(&result)
+        )
+    };
+    Ok(ReportOutput {
+        stdout,
+        stderr: audit_off_notice(enabled)
+            .map(|n| format!("{n}\n"))
+            .unwrap_or_default(),
+        exit_code: if enabled { 0 } else { cli::EXIT_NOT_COLLECTING },
+    })
 }
 
 /// What `--no-ui` says before reporting when connection auditing is off.
@@ -985,14 +1058,9 @@ fn linux_report_text(
     out
 }
 
-fn print_text_report(result: &pipeline::AnalysisResult) -> Result<()> {
-    print!("{}", wfp_report_text(result));
-    Ok(())
-}
-
-/// As [`print_text_report`], rendered to a string instead of printed, so the
-/// whole report is assertable from any host — the Windows `--no-ui` path
-/// cannot be executed on the machine this is built on.
+/// The Windows text report, rendered to a string so the whole report is
+/// assertable from any host — the Windows `--no-ui` path cannot be executed
+/// on the machine this is built on.
 ///
 /// Every rule section reads a row set with the synthetic catch-all row
 /// filtered out. It is not a rule: `default_policy::row` sets
@@ -1145,9 +1213,12 @@ mod tests {
 
     #[test]
     fn dump_blanks_binary_provider_data_but_keeps_text() {
-        // binary data reinterpreted as UTF-16, as seen on scUTL01
-        assert_eq!(printable_or_blank("\u{0204}\u{0002}"), "");
-        assert_eq!(printable_or_blank("\u{0180}\u{0001}"), "");
+        // Binary data reinterpreted as UTF-16, as seen on scUTL01. These
+        // contain no control characters (decode_provider_data already strips
+        // those), so "not a control character" would wrongly keep them.
+        assert_eq!(printable_or_blank("\u{0204}"), "");
+        assert_eq!(printable_or_blank("+ä"), "");
+        assert_eq!(printable_or_blank("¦Ç"), "");
         // a rule-id string survives whole
         assert_eq!(
             printable_or_blank("{2C5D8F41-9B0A-4E77-A1C3-6F2B90D4E815}"),
@@ -1225,6 +1296,76 @@ mod tests {
         assert_eq!(a.rules_filter.direction, Some(crate::cli::Direction::In));
         let b = parse(&["--enabled", "rules"]);
         assert!(b.rules && b.rules_filter.enabled);
+    }
+
+    struct FakeSource {
+        enabled: bool,
+    }
+
+    impl super::ReportSource for FakeSource {
+        fn audit_enabled(&self) -> anyhow::Result<bool> {
+            Ok(self.enabled)
+        }
+        fn analyze(&self) -> anyhow::Result<crate::pipeline::AnalysisResult> {
+            Ok(crate::pipeline::AnalysisResult {
+                rows: Vec::new(),
+                ctx: Default::default(),
+                unmatched: Vec::new(),
+                listeners: Vec::new(),
+            })
+        }
+    }
+
+    /// #31: with auditing off, the report still reports, says so on stderr,
+    /// and exits 3. It cannot enable anything: `ReportSource` has no way to.
+    #[test]
+    fn a_report_on_a_host_not_collecting_reports_warns_and_exits_3() {
+        let off = super::windows_report(&FakeSource { enabled: false }, false).unwrap();
+        assert_eq!(off.exit_code, crate::cli::EXIT_NOT_COLLECTING);
+        assert!(off.stderr.contains("--enable-only"), "{}", off.stderr);
+        assert!(
+            off.stdout.starts_with("Ingested 0 events"),
+            "{}",
+            off.stdout
+        );
+
+        let on = super::windows_report(&FakeSource { enabled: true }, false).unwrap();
+        assert_eq!(on.exit_code, 0);
+        assert_eq!(on.stderr, "");
+    }
+
+    #[test]
+    fn report_json_stdout_is_one_json_document_even_when_not_collecting() {
+        let off = super::windows_report(&FakeSource { enabled: false }, true).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&off.stdout).expect("stdout is JSON");
+        assert_eq!(v["collecting"], false);
+        assert_eq!(off.exit_code, crate::cli::EXIT_NOT_COLLECTING);
+    }
+
+    #[test]
+    fn read_only_commands_refuse_a_mode_that_changes_the_host() {
+        let mut a = parse(&["status", "--json"]);
+        a.enable_only = true;
+        assert!(
+            super::check_combination(&a).is_err(),
+            "status --json enable"
+        );
+        let mut b = parse(&["rules"]);
+        b.collect = Some(None);
+        assert!(super::check_combination(&b).is_err(), "rules collect");
+        let mut c = parse(&["report", "--json"]);
+        c.reset = true;
+        assert!(
+            super::check_combination(&c).is_err(),
+            "report --json --reset"
+        );
+        // the old flags keep their old tolerance
+        let mut d = parse(&["--no-ui"]);
+        d.enable_only = true;
+        assert!(
+            super::check_combination(&d).is_ok(),
+            "--enable-only --no-ui"
+        );
     }
 
     #[test]

@@ -87,7 +87,7 @@ its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (roo
 on Linux).
 
 ```
-firebreak status [--json]                  collecting? since when? where is the data?
+firebreak status [--json]                  collecting? where is the data? since when (Windows)?
 firebreak rules  [--unused] [--direction in|out] [--enabled] [--json]
 firebreak report [--json]                  the full report (= --no-ui)
 firebreak enable                           start collecting (= --enable-only)
