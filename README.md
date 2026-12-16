@@ -24,6 +24,26 @@ for updates**).
 **Requires:** Windows 10 or later / Windows Server 2016 or later, and
 administrator rights.
 
+### Windows Server
+
+- **Verified** on Server 2022 Datacenter (Desktop Experience, domain-joined):
+  the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
+  filters in under half a second.
+- **Not yet verified:** a full collection run on Server, the window on Server
+  Core, and the window on a VM without a GPU. The window needs an OpenGL
+  context. Without one, use the command line (`firebreak report`,
+  `firebreak rules`), which needs no display.
+- **Before enabling auditing on a busy server** (a domain controller, a
+  management or cluster-orchestration host), weigh the Security log. Connection
+  auditing records every allowed and blocked connection. Firebreak raises the
+  log's maximum size when it enables auditing, but on a chatty host older
+  security events still roll off faster than before. Check that this suits your
+  retention, or start on a quieter server. `firebreak restore` puts both the
+  audit policy and the log size back.
+- **On a domain-joined host, Group Policy can switch auditing back off** at its
+  next refresh. `firebreak status` warns when collection Firebreak enabled is
+  now off, and Firebreak's own Stop button did not do it.
+
 ## Start collecting early (important)
 
 Firebreak doesn't capture packets — it reads evidence that **Windows itself
