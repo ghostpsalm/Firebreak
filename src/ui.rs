@@ -1642,17 +1642,21 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Every window opens through here, so the console hand-off cannot be
+/// missed by one of them: a Start Menu launch must not leave an empty
+/// console window behind the app (see `console`).
+fn open_window(app: eframe::AppCreator<'static>) -> anyhow::Result<()> {
+    crate::console::release_owned_console();
+    eframe::run_native("firebreak", native_options(), app)
+        .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+}
+
 pub fn run_live(db_path: PathBuf) -> anyhow::Result<()> {
-    eframe::run_native(
-        "firebreak",
-        native_options(),
-        Box::new(move |cc| {
-            cc.egui_ctx.set_pixels_per_point(render_scale());
-            t::apply_style(&cc.egui_ctx);
-            Ok(Box::new(App::new_live(db_path, cc.egui_ctx.clone())))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    open_window(Box::new(move |cc| {
+        cc.egui_ctx.set_pixels_per_point(render_scale());
+        t::apply_style(&cc.egui_ctx);
+        Ok(Box::new(App::new_live(db_path, cc.egui_ctx.clone())))
+    }))
 }
 
 pub fn run_preview(
@@ -1661,36 +1665,25 @@ pub fn run_preview(
     unmatched: Vec<UnmatchedRow>,
     listeners: Vec<Listener>,
 ) -> anyhow::Result<()> {
-    eframe::run_native(
-        "firebreak",
-        native_options(),
-        Box::new(move |cc| {
-            cc.egui_ctx.set_pixels_per_point(render_scale());
-            t::apply_style(&cc.egui_ctx);
-            Ok(Box::new(App::new_ready(
-                rows, ctx_info, unmatched, listeners,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    open_window(Box::new(move |cc| {
+        cc.egui_ctx.set_pixels_per_point(render_scale());
+        t::apply_style(&cc.egui_ctx);
+        Ok(Box::new(App::new_ready(
+            rows, ctx_info, unmatched, listeners,
+        )))
+    }))
 }
 
 /// Open a window on a bundle collected elsewhere. Read-only — see
 /// [`App::read_only`] for why that is not merely a nicety.
 pub fn run_review(result: crate::pipeline::AnalysisResult, source: String) -> anyhow::Result<()> {
-    eframe::run_native(
-        "firebreak",
-        native_options(),
-        Box::new(move |cc| {
-            cc.egui_ctx.set_pixels_per_point(render_scale());
-            t::apply_style(&cc.egui_ctx);
-            let mut app =
-                App::new_ready(result.rows, result.ctx, result.unmatched, result.listeners);
-            app.review_source = Some(source);
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    open_window(Box::new(move |cc| {
+        cc.egui_ctx.set_pixels_per_point(render_scale());
+        t::apply_style(&cc.egui_ctx);
+        let mut app = App::new_ready(result.rows, result.ctx, result.unmatched, result.listeners);
+        app.review_source = Some(source);
+        Ok(Box::new(app))
+    }))
 }
 
 // ---- platform apply seam ----

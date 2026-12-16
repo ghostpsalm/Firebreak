@@ -1,5 +1,3 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 mod app_identity;
 mod audit_control;
 mod baseline_checks;
@@ -240,9 +238,6 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
 }
 
 fn main() -> Result<()> {
-    // GUI-subsystem binary: reattach to the parent terminal so CLI flags
-    // still print when run from a shell
-    console::attach_parent_console();
     let args = parse_args();
 
     if args.ui_preview {
