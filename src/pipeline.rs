@@ -397,7 +397,16 @@ fn import_events(
 /// UI's Stop button. Collected evidence is left alone — this stops new
 /// evidence accruing, it does not discard what was gathered.
 #[cfg(not(target_os = "linux"))]
-pub fn stop_collection(_db_path: &Path) -> Result<String> {
+pub fn stop_collection(db_path: &Path) -> Result<String> {
+    // So `status` can tell our own Stop from Group Policy undoing our enable.
+    // Written first, and best-effort: if the store cannot be written, the
+    // Stop still has to happen, and a Stop that turned auditing off must not
+    // report failure. A stale marker after a failed Stop is harmless,
+    // because `status` reads live audit state and shows collecting = yes.
+    if let Err(e) = Store::open(db_path).and_then(|s| s.set_meta("collection_stopped", &now_iso()))
+    {
+        eprintln!("warning: could not record the stop: {e:#}");
+    }
     audit_control::set_auditing(audit_control::AuditState {
         success: false,
         failure: false,
@@ -418,6 +427,7 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
         progress("Enabling Filtering Platform Connection auditing…");
         audit_control::enable_auditing()?;
     }
+    store.delete_meta("collection_stopped")?;
     match audit_control::security_log_max_bytes() {
         Ok(current) => {
             if current < audit_control::DEFAULT_SECURITY_LOG_BYTES {

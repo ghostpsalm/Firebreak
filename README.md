@@ -24,6 +24,26 @@ for updates**).
 **Requires:** Windows 10 or later / Windows Server 2016 or later, and
 administrator rights.
 
+### Windows Server
+
+- **Verified** on Server 2022 Datacenter (Desktop Experience, domain-joined):
+  the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
+  filters in under half a second.
+- **Not yet verified:** a full collection run on Server, the window on Server
+  Core, and the window on a VM without a GPU. The window needs an OpenGL
+  context. Without one, use the command line (`firebreak report`,
+  `firebreak rules`), which needs no display.
+- **Before enabling auditing on a busy server** (a domain controller, a
+  management or cluster-orchestration host), weigh the Security log. Connection
+  auditing records every allowed and blocked connection. Firebreak raises the
+  log's maximum size when it enables auditing, but on a chatty host older
+  security events still roll off faster than before. Check that this suits your
+  retention, or start on a quieter server. `firebreak restore` puts both the
+  audit policy and the log size back.
+- **On a domain-joined host, Group Policy can switch auditing back off** at its
+  next refresh. `firebreak status` warns when collection Firebreak enabled is
+  now off, and Firebreak's own Stop button did not do it.
+
 ## Start collecting early (important)
 
 Firebreak doesn't capture packets — it reads evidence that **Windows itself
@@ -79,10 +99,36 @@ on background workers:
    report. Ingestion is a single transaction: a crash rolls back cleanly and
    the rerun cannot double-count.
 
-Headless flags (attach to the launching terminal): `--enable-only`, `--no-ui`
-(text report), `--dump-filters` (diagnostics), `--restore-audit` (revert audit
-policy + log size to the recorded pre-Firebreak state), `--ui-preview`
-(mock-data UI), `--db <path>`.
+### Command line
+
+The same executable is a scriptable CLI on both platforms. It behaves like any
+console program: the shell waits for it, `>` and pipes capture its output, and
+its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (root
+on Linux).
+
+```
+firebreak status [--json]                  collecting? where is the data? since when (Windows)?
+firebreak rules  [--unused] [--direction in|out] [--enabled] [--json]
+firebreak report [--json]                  the full report (= --no-ui)
+firebreak enable                           start collecting (= --enable-only)
+firebreak restore                          undo it (= --restore-audit)
+firebreak collect [path]                   write an audit bundle (= --collect)
+firebreak review <bundle>                  print a bundle's report
+```
+
+- Only `enable` and `restore` change the host. `report` no longer switches
+  auditing on when it finds it off: it says so and exits 3.
+- No command edits a firewall rule. That is done only from the window.
+- `rules` prints `?` for a rule that could not be measured, and `--json` gives
+  `null`. Neither is ever `0`: zero means measured and never matched.
+- Each rule in `--json` has these fields: `name`, `display_name`, `direction`,
+  `action`, `enabled`, `scope`, `source`, `hits`, `allow`, `block`, `last_seen`.
+- Exit codes: `0` ok, `1` error, `2` bad usage, `3` `status`/`report` on a host
+  that is not collecting.
+- Progress goes to stderr, so stdout carries only the answer.
+
+Other flags: `--dump-filters` (diagnostics), `--ui-preview` (mock-data UI),
+`--db <path>`.
 
 ## Audit another PC (offline)
 
