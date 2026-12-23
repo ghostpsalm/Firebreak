@@ -432,8 +432,8 @@ fn main() -> Result<()> {
             );
         }
         eprintln!(
-            "No supported Linux firewall backend is active (Firebreak supports ufw and \
-             firewalld; raw nftables is not wired up yet)."
+            "No supported Linux firewall backend is active (Firebreak supports ufw, \
+             firewalld and raw nftables)."
         );
     }
 
@@ -1757,5 +1757,31 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn egui_extras_is_not_a_dependency() {
+        // Nothing uses it; dead dependencies are deleted, not carried (#35).
+        let manifest = include_str!("../Cargo.toml");
+        assert!(!manifest
+            .lines()
+            .any(|l| l.trim_start().starts_with("egui_extras")));
+    }
+
+    #[test]
+    fn no_backend_message_names_every_backend() {
+        // main's fall-through message once said raw nftables was "not wired
+        // up yet" while detection already supported it (#35). Read main's own
+        // body, joined across line continuations, so a rewrap cannot fail it.
+        let src = include_str!("main.rs");
+        let start = src.find("fn main() -> Result<()> {").unwrap();
+        let end = start + src[start..].find("\nfn run_update(").unwrap();
+        let body = src[start..end]
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(body.contains("Firebreak supports ufw, firewalld and raw nftables"));
+        assert!(!body.contains("not wired up"));
     }
 }
