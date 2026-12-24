@@ -23,6 +23,8 @@ pub mod counters;
 pub mod default_policy;
 pub mod firewalld;
 pub mod nftables;
+#[cfg(test)]
+mod nftables_comment_tests;
 pub mod proc;
 pub mod ufw;
 
