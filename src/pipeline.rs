@@ -405,7 +405,7 @@ pub fn stop_collection(db_path: &Path) -> Result<String> {
     // because `status` reads live audit state and shows collecting = yes.
     if let Err(e) = Store::open(db_path).and_then(|s| s.set_meta("collection_stopped", &now_iso()))
     {
-        eprintln!("warning: could not record the stop: {e:#}");
+        errln!("warning: could not record the stop: {e:#}");
     }
     audit_control::set_auditing(audit_control::AuditState {
         success: false,
@@ -438,11 +438,11 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
                 if let Err(e) = audit_control::set_security_log_max_bytes(
                     audit_control::DEFAULT_SECURITY_LOG_BYTES,
                 ) {
-                    eprintln!("warning: could not resize Security log: {e:#}");
+                    errln!("warning: could not resize Security log: {e:#}");
                 }
             }
         }
-        Err(e) => eprintln!("warning: could not read Security log size: {e:#}"),
+        Err(e) => errln!("warning: could not read Security log size: {e:#}"),
     }
     let now = now_iso();
     if store.get_meta("collection_started")?.is_none() {
@@ -458,7 +458,7 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
     progress("Snapshotting rule set…");
     match firewall_rules::enumerate_rules() {
         Ok(rules) => store.snapshot_rules(&rules, &now)?,
-        Err(e) => eprintln!("warning: rule snapshot failed: {e:#}"),
+        Err(e) => errln!("warning: rule snapshot failed: {e:#}"),
     }
     Ok(())
 }
@@ -814,7 +814,7 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     if skipped > 0 {
         // the checkpoint advances past these, so flag them rather than let
         // them vanish from the counts unseen
-        eprintln!("warning: {skipped} matched events could not be parsed and were skipped");
+        errln!("warning: {skipped} matched events could not be parsed and were skipped");
         note = format!(
             "{skipped} Security-log event(s) matched the audit filter but could not be \
              parsed — they are not reflected in the counts below. {note}"

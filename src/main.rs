@@ -1,9 +1,12 @@
+// First, so its output macros are in scope in every module below.
+#[macro_use]
+mod console;
+
 mod app_identity;
 mod audit_control;
 mod baseline_checks;
 mod cli;
 mod collect;
-mod console;
 mod default_policy;
 mod desktop;
 mod elevation;
@@ -108,7 +111,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
             "--direction" => match it.next().as_deref().and_then(cli::Direction::parse) {
                 Some(d) => args.rules_filter.direction = Some(d),
                 None => {
-                    eprintln!("--direction takes in or out");
+                    errln!("--direction takes in or out");
                     std::process::exit(2);
                 }
             },
@@ -146,7 +149,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     args.review = it.next().map(Into::into);
                 }
                 None => {
-                    eprintln!("--review requires the path to a bundle (.zip)");
+                    errln!("--review requires the path to a bundle (.zip)");
                     std::process::exit(2);
                 }
             },
@@ -155,7 +158,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
             "--telemetry" => match it.peek().filter(|p| !p.starts_with("--")) {
                 Some(_) => args.telemetry = it.next(),
                 None => {
-                    eprintln!("--telemetry requires on, off, status or preview");
+                    errln!("--telemetry requires on, off, status or preview");
                     std::process::exit(2);
                 }
             },
@@ -164,12 +167,12 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                 None => {
                     // covers both a missing value and a following flag
                     // (`--db --no-ui` must not treat "--no-ui" as a path)
-                    eprintln!("--db requires a path argument");
+                    errln!("--db requires a path argument");
                     std::process::exit(2);
                 }
             },
             "--help" | "-h" => {
-                println!(
+                outln!(
                     "Firebreak — Observe first. Enforce with confidence.\n\
                      Firewall rule-usage auditor for Windows and Linux.\n\n\
                      USAGE:\n\
@@ -287,13 +290,13 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                 std::process::exit(0);
             }
             other => {
-                eprintln!("unknown argument: {other} (see --help)");
+                errln!("unknown argument: {other} (see --help)");
                 std::process::exit(2);
             }
         }
     }
     if let Err(msg) = check_combination(&args) {
-        eprintln!("{msg} (see --help)");
+        errln!("{msg} (see --help)");
         std::process::exit(2);
     }
     args
@@ -354,7 +357,17 @@ fn check_combination(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+/// Errors are printed here rather than by returning them from `main`: std
+/// would write them unfolded, past the console sink (#47). Same text, same
+/// exit code.
+fn main() {
+    if let Err(e) = run() {
+        console::err(&format!("Error: {e:?}\n"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let args = parse_args();
 
     if args.ui_preview {
@@ -413,11 +426,11 @@ fn main() -> Result<()> {
         // useful on a host Firebreak cannot yet audit.
         if args.install_desktop {
             mark(&args.db_path, telemetry::Feature::Desktop);
-            println!("{}", desktop::install()?);
+            outln!("{}", desktop::install()?);
             return Ok(());
         }
         if args.uninstall_desktop {
-            println!("{}", desktop::uninstall()?);
+            outln!("{}", desktop::uninstall()?);
             return Ok(());
         }
         if let Some(backend) = linux::detect()? {
@@ -431,7 +444,7 @@ fn main() -> Result<()> {
                 "no supported firewall backend (ufw, firewalld or nftables) is active on this host"
             );
         }
-        eprintln!(
+        errln!(
             "No supported Linux firewall backend is active (Firebreak supports ufw, \
              firewalld and raw nftables)."
         );
@@ -444,26 +457,26 @@ fn main() -> Result<()> {
 /// lives in `update`, so an unverifiable download is refused here too.
 fn run_update(install: bool) -> Result<()> {
     let release = update::check()?;
-    println!("Running: {}", release.current);
-    println!("Latest:  {}", release.latest);
+    outln!("Running: {}", release.current);
+    outln!("Latest:  {}", release.latest);
     if !release.newer {
-        println!("Already up to date.");
+        outln!("Already up to date.");
         return Ok(());
     }
     if !install {
-        println!("A newer release is available. Run --update to install it.");
+        outln!("A newer release is available. Run --update to install it.");
         return Ok(());
     }
-    println!("Downloading and verifying {}…", update::ASSET);
+    outln!("Downloading and verifying {}…", update::ASSET);
     let path = update::download_and_install()?;
-    println!(
+    outln!(
         "Installed {} at {}. The previous binary is alongside it as {}.old.",
         release.latest,
         path.display(),
         update::ASSET
     );
     #[cfg(target_os = "linux")]
-    println!(
+    outln!(
         "The desktop entry now points at the new binary ({}).",
         desktop::DESKTOP_FILE
     );
@@ -481,28 +494,26 @@ fn run_telemetry(cmd: &str, db_path: &std::path::Path, backend: &str) -> Result<
     match cmd {
         "on" => {
             telemetry::set_consent(&store, telemetry::Consent::Granted, chrono::Utc::now())?;
-            println!("Telemetry is on — one anonymous ping a day, at most.");
+            outln!("Telemetry is on — one anonymous ping a day, at most.");
             if !telemetry::configured() {
-                println!(
-                    "This build has no collector configured, so nothing will actually be sent."
-                );
+                outln!("This build has no collector configured, so nothing will actually be sent.");
             }
-            println!("See exactly what it sends:  firebreak --telemetry preview");
+            outln!("See exactly what it sends:  firebreak --telemetry preview");
         }
         "off" => {
             telemetry::set_consent(&store, telemetry::Consent::Denied, chrono::Utc::now())?;
-            println!(
+            outln!(
                 "Telemetry is off. The stored install ID and run history have been erased, \
                  so there is nothing left here to send."
             );
         }
         "status" => {
             for line in telemetry::status_lines(&store) {
-                println!("{line}");
+                outln!("{line}");
             }
         }
         "preview" => {
-            println!(
+            outln!(
                 "This is the entire payload, built by the same code that sends it.\n\
                  It goes to {} and nowhere else.\n",
                 if telemetry::configured() {
@@ -511,10 +522,10 @@ fn run_telemetry(cmd: &str, db_path: &std::path::Path, backend: &str) -> Result<
                     "(no collector configured in this build)"
                 }
             );
-            println!(
-                "{}",
+            console::out_raw(&format!(
+                "{}\n",
                 serde_json::to_string_pretty(&telemetry::preview(&store, backend)?)?
-            );
+            ));
         }
         other => bail!("--telemetry takes on, off, status or preview (got {other:?})"),
     }
@@ -595,8 +606,8 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
             std::path::PathBuf::from(review::default_name(&pipeline::hostname()))
         });
         let written = review::export(&args.db_path, &out)?;
-        println!("Audit bundle written to:\n  {}", written.display());
-        println!(
+        outln!("Audit bundle written to:\n  {}", written.display());
+        outln!(
             "Open it anywhere — Linux or Windows:  firebreak --review {}",
             written.display()
         );
@@ -621,11 +632,11 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
     }
 
     if args.enable_only {
-        println!("{}", linux::enable_collection(backend, &args.db_path)?);
+        outln!("{}", linux::enable_collection(backend, &args.db_path)?);
         return Ok(());
     }
     if args.restore_audit {
-        println!("{}", linux::stop_collection(backend, &args.db_path)?);
+        outln!("{}", linux::stop_collection(backend, &args.db_path)?);
         return Ok(());
     }
 
@@ -647,7 +658,7 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
     let store = Store::open(&args.db_path)?;
     if args.reset {
         store.reset_counter_state()?;
-        println!("Cleared collected rule usage. Counting restarts from the next run.");
+        outln!("Cleared collected rule usage. Counting restarts from the next run.");
         return Ok(());
     }
     if args.no_ui && args.json {
@@ -714,15 +725,15 @@ fn run_windows(args: Args) -> Result<()> {
     if args.export_support {
         let path = support::default_path();
         support::export(&path)?;
-        println!("Support bundle written to:\n  {}", path.display());
-        println!("Review/redact if needed, then send it back for diagnosis.");
+        outln!("Support bundle written to:\n  {}", path.display());
+        outln!("Review/redact if needed, then send it back for diagnosis.");
         return Ok(());
     }
     if let Some(path) = args.collect {
         let out = path.unwrap_or_else(collect::default_bundle_path);
-        collect::collect(&out, &|s: &str| println!("{s}"))?;
-        println!("Bundle written to:\n  {}", out.display());
-        println!("Open it on your analysis machine: Settings -> Import Firebreak export...");
+        collect::collect(&out, &|s: &str| outln!("{s}"))?;
+        outln!("Bundle written to:\n  {}", out.display());
+        outln!("Open it on your analysis machine: Settings -> Import Firebreak export...");
         return Ok(());
     }
     if args.restore_audit {
@@ -731,14 +742,12 @@ fn run_windows(args: Args) -> Result<()> {
     }
     if args.reset {
         pipeline::reset(&args.db_path)?;
-        println!(
-            "Cleared usage data and checkpoint. The next run re-scans the whole Security log."
-        );
+        outln!("Cleared usage data and checkpoint. The next run re-scans the whole Security log.");
         return Ok(());
     }
     if args.enable_only {
-        pipeline::enable_collection(&args.db_path, &|s: &str| println!("{s}"))?;
-        println!(
+        pipeline::enable_collection(&args.db_path, &|s: &str| outln!("{s}"))?;
+        outln!(
             "--enable-only: auditing is enabled. Run firebreak again later to analyze.\n\
              Note: local audit policy can be overridden by Group Policy on refresh; \
              re-check with: auditpol /get /subcategory:{}",
@@ -752,8 +761,9 @@ fn run_windows(args: Args) -> Result<()> {
         // high-volume Security-log stream as a side effect of "print me a
         // report". Enabling is --enable-only's job, done on purpose.
         let out = windows_report(&LiveReportSource(&args.db_path), args.json)?;
-        eprint!("{}", out.stderr);
-        print!("{}", out.stdout);
+        err!("{}", out.stderr);
+        use std::io::IsTerminal;
+        console::out_raw(&out.stdout_for(cfg!(windows), std::io::stdout().is_terminal()));
         if out.exit_code != 0 {
             std::process::exit(out.exit_code);
         }
@@ -767,11 +777,12 @@ fn run_windows(args: Args) -> Result<()> {
 
 /// Progress for a CLI run, kept off stdout so stdout carries only the answer.
 fn progress(s: &str) {
-    eprintln!("{s}");
+    errln!("{s}");
 }
 
+/// JSON goes out as UTF-8 and unfolded: it is for a parser, not a reader.
 fn print_json(v: &serde_json::Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+    console::out_raw(&format!("{}\n", serde_json::to_string_pretty(v)?));
     Ok(())
 }
 
@@ -780,7 +791,7 @@ fn finish_status(status: &cli::Status, json: bool) -> Result<()> {
     if json {
         print_json(&status.json())?;
     } else {
-        print!("{}", status.text());
+        out!("{}", status.text());
     }
     match status.exit_code() {
         0 => Ok(()),
@@ -792,7 +803,7 @@ fn print_rules(result: &pipeline::AnalysisResult, args: &Args) -> Result<()> {
     if args.json {
         print_json(&cli::rules_json(&result.rows, &args.rules_filter))
     } else {
-        print!("{}", cli::rules_text(&result.rows, &args.rules_filter));
+        out!("{}", cli::rules_text(&result.rows, &args.rules_filter));
         Ok(())
     }
 }
@@ -854,6 +865,20 @@ struct ReportOutput {
     stdout: String,
     stderr: String,
     exit_code: i32,
+    /// `stdout` is a JSON document, which goes out unfolded: folding a
+    /// curly quote inside a string to `"` would break the document.
+    json: bool,
+}
+
+impl ReportOutput {
+    /// `stdout` as it should reach a stream with these properties.
+    fn stdout_for(&self, windows: bool, terminal: bool) -> std::borrow::Cow<'_, str> {
+        if self.json {
+            std::borrow::Cow::Borrowed(&self.stdout)
+        } else {
+            console::for_stream(&self.stdout, windows, terminal)
+        }
+    }
 }
 
 /// The Windows report path, as a decision over its inputs: whatever the
@@ -881,6 +906,7 @@ fn windows_report(src: &dyn ReportSource, json: bool) -> Result<ReportOutput> {
             .map(|n| format!("{n}\n"))
             .unwrap_or_default(),
         exit_code: if enabled { 0 } else { cli::EXIT_NOT_COLLECTING },
+        json,
     })
 }
 
@@ -898,15 +924,15 @@ fn audit_off_notice(audit_enabled: bool) -> Option<String> {
 /// Put the host's audit configuration back to what was recorded before
 /// firebreak first changed it (S-06). Collected usage data is left untouched.
 fn restore_audit(store: &Store) -> Result<()> {
-    println!("{}", pipeline::restore_audit_state(store)?);
+    outln!("{}", pipeline::restore_audit_state(store)?);
     Ok(())
 }
 
 fn dump_filters() -> Result<()> {
     let filters = filter_map::enumerate_filters()?;
-    println!("filter_id\tname\tprovider_context_key\tprovider_data_utf16\tprovider_data_hex");
+    outln!("filter_id\tname\tprovider_context_key\tprovider_data_utf16\tprovider_data_hex");
     for f in &filters {
-        println!(
+        outln!(
             "{}\t{}\t{}\t{}\t{}",
             f.filter_id,
             f.name,
@@ -915,7 +941,7 @@ fn dump_filters() -> Result<()> {
             f.provider_data_hex
         );
     }
-    eprintln!(
+    errln!(
         "{} filters. Cross-check a FilterRTID from a 5156 event against this list.",
         filters.len()
     );
@@ -947,7 +973,7 @@ fn print_linux_report(backend: linux::Backend, report: &linux::Report) {
     // keep out of the tests. `the_system_sources_are_ufws_two_defaults_files`
     // pins what `system()` returns; everything below it is covered by
     // `linux_report_text`'s tests.
-    print!(
+    out!(
         "{}",
         linux_report_text(backend, report, &linux::default_policy::Sources::system())
     );
@@ -1363,6 +1389,38 @@ mod tests {
         assert_eq!(off.exit_code, crate::cli::EXIT_NOT_COLLECTING);
     }
 
+    /// A source whose text carries glyphs the Windows pipe fold rewrites.
+    struct QuotedSource;
+
+    impl super::ReportSource for QuotedSource {
+        fn audit_enabled(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn analyze(&self) -> anyhow::Result<crate::pipeline::AnalysisResult> {
+            let mut r = super::ReportSource::analyze(&FakeSource { enabled: true })?;
+            r.ctx.hostname = "Allow \u{201c}Remote Desktop\u{201d} \u{2014} TCP".into();
+            Ok(r)
+        }
+    }
+
+    /// #47: on a Windows pipe the text report folds to ASCII, but `--json`
+    /// goes out as it is. Folding `“` to `"` inside a JSON string ends the
+    /// string early and the document no longer parses.
+    #[test]
+    fn a_piped_windows_json_report_is_not_folded() {
+        let json = super::windows_report(&QuotedSource, true).unwrap();
+        let piped = json.stdout_for(true, false);
+        let v: serde_json::Value = serde_json::from_str(&piped).expect("piped stdout is JSON");
+        assert_eq!(
+            v["host"],
+            "Allow \u{201c}Remote Desktop\u{201d} \u{2014} TCP"
+        );
+
+        let text = super::windows_report(&QuotedSource, false).unwrap();
+        assert!(text.stdout_for(true, false).is_ascii(), "text report folds");
+        assert_eq!(text.stdout_for(true, true), text.stdout, "console as is");
+    }
+
     #[test]
     fn our_own_stop_is_not_blamed_on_group_policy() {
         assert!(super::enabled_by_firebreak(true, false), "ours, still on");
@@ -1774,7 +1832,7 @@ mod tests {
         // up yet" while detection already supported it (#35). Read main's own
         // body, joined across line continuations, so a rewrap cannot fail it.
         let src = include_str!("main.rs");
-        let start = src.find("fn main() -> Result<()> {").unwrap();
+        let start = src.find("fn run() -> Result<()> {").unwrap();
         let end = start + src[start..].find("\nfn run_update(").unwrap();
         let body = src[start..end]
             .replace("\\\n", " ")

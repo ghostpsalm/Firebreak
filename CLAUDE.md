@@ -272,6 +272,12 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
   release decision, never bundled into a feature commit. Multi-step work
   is numbered inline, e.g. `#7 de-PowerShell (1/n): ...` / `(2/n): ...`.
   No AI attribution trailers.
+- **CLI output goes through the `console` macros** (`outln!`, `out!`,
+  `errln!`, `err!`), never a bare `println!`: on Windows they fold
+  Firebreak's own punctuation to ASCII when the stream is not a console,
+  because PowerShell reads a pipe as the OEM code page (#47). JSON goes
+  through `console::out_raw`, unfolded. A new glyph goes into
+  `console::fold_char`; the source-scan tests in `console.rs` enforce both.
 - **Tests are inline**, `#[cfg(test)] mod tests` at the bottom of the file
   they cover, not a separate `tests/` tree.
 - **Dead code is deleted, not `#[allow]`ed** — with two known, deliberate
