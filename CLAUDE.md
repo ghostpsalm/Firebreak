@@ -285,6 +285,14 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
   `[profile.release]`: fat LTO, one codegen unit, `panic = "abort"`) — the
   Security-log XML parsing and SQLite ingest hot paths and UI frame times
   matter more than a few extra MB on disk.
+- **Published binaries come only from `./scripts/release-build.sh`**, never
+  from a plain `cargo build` on a workstation. v0.7.82 was built that way,
+  needed glibc 2.43, and would not start on Ubuntu 24.04, Debian or RHEL 9
+  (#41). The script links Linux against a glibc 2.31 baseline with
+  cargo-zigbuild and fails if the binary asks for anything newer. Don't
+  raise `GLIBC_BASELINE` without updating `README.md` and `install/README.md`,
+  and don't drop the check. `scripts/release-build-test.sh` tests it,
+  and the gate runs that on Linux.
 
 ## Risk profile
 

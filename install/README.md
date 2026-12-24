@@ -17,6 +17,11 @@ Installs to `/usr/local/bin/firebreak` and adds a desktop entry, so Firebreak
 appears in the application menu and asks for authorisation (pkexec) when
 launched. `--prefix DIR`, `--no-desktop` and `--uninstall` are accepted.
 
+The Linux binary is x86_64 and needs **glibc 2.31 or newer**, so it runs on
+Ubuntu 20.04+, Debian 11+, RHEL/Rocky 9+ and current Fedora. RHEL 8 (glibc
+2.28) and musl distributions such as Alpine are not supported.
+`scripts/release-build.sh` enforces that baseline on every release build.
+
 ## Windows
 
 ```powershell
