@@ -1,13 +1,13 @@
-# firebreak-collect.ps1 — offline evidence collector
+# firebreak-collect.ps1 -- offline evidence collector
 #
 # Run this ELEVATED on the device you want to audit, then open the produced
 # firebreak-export-<HOST>-<stamp>.zip on your analysis machine via
-# Firebreak → Settings → "Import Firebreak export…".
+# Firebreak -> Settings -> "Import Firebreak export...".
 #
 # It only READS: firewall rules, network profiles, and the Security event
 # log (connection-audit events 5156/5157). Nothing on the device is changed.
 # Note: if connection auditing was never enabled on this device, there will
-# be no events to collect — enable it first and come back later:
+# be no events to collect -- enable it first and come back later:
 #   auditpol /set /subcategory:{0CCE9226-69AE-11D9-BED3-505054503030} /success:enable /failure:enable
 #   wevtutil sl Security /ms:536870912
 

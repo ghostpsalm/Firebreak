@@ -34,6 +34,16 @@ if (( ${#missing[@]} )); then
     exit 1
 fi
 
+# Windows PowerShell 5.1 reads a BOM-less .ps1 as Windows-1252, so an em
+# dash's 0x94 becomes a closing quote and `powershell -File` fails to parse
+# (#40). ASCII rather than a BOM: a BOM is invisible in review and editors
+# strip it.
+echo "== powershell scripts are ASCII =="
+if LC_ALL=C grep -rn --include='*.ps1' --exclude-dir=target --exclude-dir=.git $'[\x80-\xff]' .; then
+    echo "!! non-ASCII in a .ps1 — Windows PowerShell 5.1 reads BOM-less scripts as Windows-1252 (#40)" >&2
+    exit 1
+fi
+
 echo "== cargo fmt --check =="
 cargo fmt --check
 
