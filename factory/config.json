@@ -1,3 +1,22 @@
 {
-  "auto_merge": false
+  "auto_merge": true,
+  "required_checks": [
+    {
+      "name": "gate",
+      "app": "github-actions",
+      "workflow": ".github/workflows/ci.yml"
+    }
+  ],
+  "required_legs": [
+    {"prefix": "receiver (server/receiver) :: "},
+    {"prefix": "release-build glibc check :: "},
+    {"prefix": "linux::"},
+    {"prefix": "update::"},
+    {"prefix": "telemetry::"},
+    {"prefix": "secure_dir::"},
+    {"prefix": "store::"},
+    {"prefix": "cli::"},
+    {"prefix": "collect::"},
+    {"prefix": "review::"}
+  ]
 }
