@@ -153,12 +153,17 @@ firebreak.exe --collect
 Can't run the exe on that box? **Settings → Save collection script (.ps1)…**
 writes a standalone PowerShell collector that produces the same bundle.
 
-Bring the `firebreak-export-<host>-<stamp>.zip` back and open it with
-**Settings → Import Firebreak export…**. It analyses that device's rules
-against its own events — a **read-only** review session (you can't reach out
-and change another machine's firewall, so Apply is disabled). The target must
-have had connection auditing running first (see above), or there'll be no
-events to collect.
+Bring the `firebreak-export-<host>-<stamp>.zip` back to a Windows machine and
+open it with `firebreak --review <bundle>` (add `--no-ui`, or use
+`firebreak review <bundle>`, for a text report) or **Settings → Import
+Firebreak export…**. It analyses that device's rules against its own events —
+a **read-only** review session (you can't reach out and change another
+machine's firewall, so Apply is disabled). The bundle carries a Security log,
+and replaying it needs the Windows event API, so it opens only on Windows; on
+Linux `review` says so and exits 1. (A bundle collected on Linux carries
+totals instead and opens on either platform.) The target must have had
+connection auditing running first (see above), or there'll be no events to
+collect.
 
 ## What you see
 

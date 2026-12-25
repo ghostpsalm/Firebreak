@@ -1,8 +1,8 @@
 # firebreak-collect.ps1 -- offline evidence collector
 #
 # Run this ELEVATED on the device you want to audit, then open the produced
-# firebreak-export-<HOST>-<stamp>.zip on your analysis machine via
-# Firebreak -> Settings -> "Import Firebreak export...".
+# firebreak-export-<HOST>-<stamp>.zip with Firebreak on a Windows analysis
+# machine: firebreak --review <zip>, or Settings -> "Import Firebreak export...".
 #
 # It only READS: firewall rules, network profiles, and the Security event
 # log (connection-audit events 5156/5157). Nothing on the device is changed.
@@ -90,4 +90,4 @@ Remove-Item -Recurse -Force $work
 
 Write-Host ""
 Write-Host "Done: $out"
-Write-Host "Open it on your analysis machine: Firebreak -> Settings -> Import Firebreak export..."
+Write-Host "Open it with Firebreak on Windows: firebreak --review `"$out`" (or Settings -> Import Firebreak export...)"
