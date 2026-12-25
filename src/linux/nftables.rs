@@ -18,8 +18,9 @@
 //!    inserted before the verdict, so the match semantics cannot drift.
 //!  * The whole ruleset is backed up first, to the secured data directory.
 //!  * After writing, every touched rule is re-read and checked to be the
-//!    original expression plus exactly one counter. Anything else and the
-//!    change is rolled back from the backup.
+//!    original rule (expression, comment and every other field) plus exactly
+//!    one counter. Anything else and the change is rolled back from the
+//!    backup.
 //!
 //! A counter is a pure side effect — it does not alter a packet's fate — so
 //! the worst realistic outcome is a rule that fails to replace, which nft
@@ -49,6 +50,10 @@ pub struct NftRule {
     pub handle: u64,
     /// The rule's expression array, verbatim from the kernel.
     pub expr: Value,
+    /// Every other rule-level field the kernel returned — family, table,
+    /// chain, handle, `comment`, and whatever a later nft adds. A `replace`
+    /// swaps the whole rule, so anything not sent back is deleted.
+    pub attrs: serde_json::Map<String, Value>,
     /// Packets counted, when the rule carries a counter.
     pub counter: Option<i64>,
     /// Human-readable rule text, from `nft -a list ruleset`.
@@ -251,6 +256,8 @@ pub fn parse_ruleset(json: &Value, listing: &str) -> Vec<NftRule> {
             .unwrap_or_else(|| Value::Array(vec![]));
         let family = rule["family"].as_str().unwrap_or_default().to_string();
         let chain = rule["chain"].as_str().unwrap_or_default().to_string();
+        let mut attrs = rule.as_object().cloned().unwrap_or_default();
+        attrs.remove("expr");
         let key = format!("{family}/{table}/{chain}/{}", expr_digest(&expr));
         let occurrence = {
             let slot = seen.entry(key).or_insert(0);
@@ -266,6 +273,7 @@ pub fn parse_ruleset(json: &Value, listing: &str) -> Vec<NftRule> {
             chain,
             handle,
             expr,
+            attrs,
             occurrence,
         });
     }
@@ -306,20 +314,24 @@ pub fn without_counter(expr: &Value) -> Option<Value> {
     ))
 }
 
-/// An `nft -j -f -` payload replacing each rule in place.
+/// An `nft -j -f -` payload replacing each rule in place. The rule is sent
+/// back with every field it was read with — a `replace` swaps the whole
+/// rule, so a comment left out would be deleted.
 pub fn replace_payload(edits: &[(&NftRule, Value)]) -> Value {
     json!({
         "nftables": edits
             .iter()
-            .map(|(rule, expr)| json!({
-                "replace": { "rule": {
-                    "family": rule.family,
-                    "table": rule.table,
-                    "chain": rule.chain,
-                    "handle": rule.handle,
-                    "expr": expr,
-                }}
-            }))
+            .map(|(rule, expr)| {
+                let mut body = rule.attrs.clone();
+                // positional input; meaningless beside a handle
+                body.remove("index");
+                body.insert("family".into(), json!(rule.family));
+                body.insert("table".into(), json!(rule.table));
+                body.insert("chain".into(), json!(rule.chain));
+                body.insert("handle".into(), json!(rule.handle));
+                body.insert("expr".into(), expr.clone());
+                json!({ "replace": { "rule": body } })
+            })
             .collect::<Vec<_>>()
     })
 }
@@ -400,8 +412,8 @@ fn backup_path(db_path: &std::path::Path) -> std::path::PathBuf {
 /// Add a counter to every rule that lacks one.
 ///
 /// Writes a full ruleset backup first, then verifies every touched rule came
-/// back as the original expression plus exactly one counter — restoring from
-/// the backup if it did not.
+/// back as the original rule plus exactly one counter — restoring from the
+/// backup if it did not.
 pub fn add_counters(db_path: &std::path::Path) -> Result<String> {
     let rules = read_rules()?;
     let edits: Vec<(&NftRule, Value)> = rules
@@ -474,6 +486,14 @@ pub fn verify(edits: &[(&NftRule, Value)], after: &[NftRule]) -> Option<String> 
         if strip_counter_values(&restored) != strip_counter_values(&original.expr) {
             return Some(format!(
                 "rule handle {} no longer matches what it did before",
+                original.handle
+            ));
+        }
+        // and everything beside the expression — a comment above all — must
+        // have come through the replace untouched
+        if now.attrs != original.attrs {
+            return Some(format!(
+                "rule handle {} came back with different rule properties (e.g. its comment)",
                 original.handle
             ));
         }
