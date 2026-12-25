@@ -365,8 +365,21 @@ pub fn export(out_path: &Path) -> Result<()> {
         }
     }
 
-    std::fs::write(out_path, o).with_context(|| format!("writing {}", out_path.display()))?;
+    std::fs::write(out_path, to_file_bytes(&o))
+        .with_context(|| format!("writing {}", out_path.display()))?;
     Ok(())
+}
+
+/// The report as it goes on disk: UTF-8 behind a BOM. Windows PowerShell
+/// 5.1 `Get-Content` (and older Notepad) reads BOM-less text as
+/// Windows-1252, which garbles every em dash here and every non-ASCII rule
+/// name, path or event field the host supplies. Keeping the text ASCII
+/// can't fix the latter, so the encoding is declared instead.
+fn to_file_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(3 + text.len());
+    bytes.extend_from_slice("\u{FEFF}".as_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
 }
 
 /// The Direction field's raw `%%` token, straight out of the event XML —
@@ -395,3 +408,8 @@ fn os_version() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into())
 }
+
+// Out of line (`src/support/tests.rs`) rather than the usual inline block,
+// so a mutation of `export` above never lands in the test's own file.
+#[cfg(test)]
+mod tests;
