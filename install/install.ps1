@@ -3,9 +3,9 @@
 #   irm https://raw.githubusercontent.com/ghostpsalm/Firebreak/main/install/install.ps1 | iex
 #
 # Installs the latest release to %ProgramFiles%\Firebreak and adds a Start
-# Menu shortcut. Firebreak requires administrator rights by design — every
+# Menu shortcut. Firebreak requires administrator rights by design -- every
 # read in its evidence loop (Security log, audit policy, WFP filter table) is
-# admin-bound — so the shortcut inherits the executable's own manifest and
+# admin-bound -- so the shortcut inherits the executable's own manifest and
 # prompts via UAC when launched.
 #
 # The release signature is verified when minisign is available; when it is
@@ -35,7 +35,7 @@ function Assert-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($id)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw "Run this in an elevated PowerShell — it installs to $Prefix. (Start menu -> Windows PowerShell -> Run as administrator)"
+        throw "Run this in an elevated PowerShell -- it installs to $Prefix. (Start menu -> Windows PowerShell -> Run as administrator)"
     }
 }
 
