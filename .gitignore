@@ -1,5 +1,7 @@
 /target
 /server/receiver/target
+# release binaries from scripts/release-build.sh
+/dist/
 
 # Terraform working state. terraform.tfvars names the tenancy and points at
 # an API signing key; the state file additionally holds the rendered
