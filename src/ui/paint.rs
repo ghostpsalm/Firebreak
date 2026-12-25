@@ -661,7 +661,6 @@ fn settings_menu(
             .inner_margin(egui::Margin::same(4.0))
             .show(ui, |ui| {
                 ui.set_width(202.0);
-                let ready = app.phase == Phase::Ready && app.db_path.is_some();
                 if menu_item(
                     ui,
                     "Export usage to CSV…",
@@ -670,40 +669,48 @@ fn settings_menu(
                     do_export_csv(app);
                     app.settings_open = false;
                 }
-                if menu_item(ui, "Import events from .evtx…", app.db_path.is_some()) {
-                    app.settings_open = false;
-                    do_import_evtx(app, ctx);
-                }
-                if menu_item(ui, "Import Firebreak export…", app.db_path.is_some()) {
-                    app.settings_open = false;
-                    do_import_bundle(app, ctx);
-                }
-                if menu_item(ui, "Save collection script (.ps1)…", true) {
-                    app.settings_open = false;
-                    do_save_collect_script(app);
-                }
-                if menu_item(ui, "Rescan entire log", ready) {
-                    if let Some(db) = app.db_path.clone() {
-                        let _ = crate::pipeline::reset(&db);
-                        app.phase = Phase::Loading;
-                        app.spawn_detect(db, ctx.clone());
+                // Security-log replay, the PowerShell collector, audit
+                // policy and %ProgramData%: none of it exists on Linux, so
+                // the items are not offered there rather than offered and
+                // then refused.
+                #[cfg(windows)]
+                {
+                    let ready = app.phase == Phase::Ready && app.db_path.is_some();
+                    if menu_item(ui, "Import events from .evtx…", app.db_path.is_some()) {
+                        app.settings_open = false;
+                        do_import_evtx(app, ctx);
                     }
-                    app.settings_open = false;
-                }
-                if menu_item(ui, "Restore audit policy", app.db_path.is_some()) {
-                    if let Some(db) = app.db_path.clone() {
-                        if let Ok(store) = crate::store::Store::open(&db) {
-                            match crate::pipeline::restore_audit_state(&store) {
-                                Ok(m) => app.report(m, false),
-                                Err(e) => app.report(format!("Restore failed: {e:#}"), true),
+                    if menu_item(ui, "Import Firebreak export…", app.db_path.is_some()) {
+                        app.settings_open = false;
+                        do_import_bundle(app, ctx);
+                    }
+                    if menu_item(ui, "Save collection script (.ps1)…", true) {
+                        app.settings_open = false;
+                        do_save_collect_script(app);
+                    }
+                    if menu_item(ui, "Rescan entire log", ready) {
+                        if let Some(db) = app.db_path.clone() {
+                            let _ = crate::pipeline::reset(&db);
+                            app.phase = Phase::Loading;
+                            app.spawn_detect(db, ctx.clone());
+                        }
+                        app.settings_open = false;
+                    }
+                    if menu_item(ui, "Restore audit policy", app.db_path.is_some()) {
+                        if let Some(db) = app.db_path.clone() {
+                            if let Ok(store) = crate::store::Store::open(&db) {
+                                match crate::pipeline::restore_audit_state(&store) {
+                                    Ok(m) => app.report(m, false),
+                                    Err(e) => app.report(format!("Restore failed: {e:#}"), true),
+                                }
                             }
                         }
+                        app.settings_open = false;
                     }
-                    app.settings_open = false;
-                }
-                if menu_item(ui, "Open data folder", true) {
-                    open_data_folder();
-                    app.settings_open = false;
+                    if menu_item(ui, "Open data folder", true) {
+                        open_data_folder();
+                        app.settings_open = false;
+                    }
                 }
                 ui.separator();
                 if menu_item(ui, "Check for updates…", true) {
@@ -724,18 +731,15 @@ fn settings_menu(
     }
 }
 
+#[cfg(windows)]
 fn open_data_folder() {
     let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
     let dir = std::path::Path::new(&base).join("firebreak");
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(windows)]
-    {
-        let explorer = std::path::Path::new(
-            &std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
-        )
-        .join("explorer.exe");
-        let _ = crate::syspath::command(explorer).arg(&dir).spawn();
-    }
+    let explorer =
+        std::path::Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("explorer.exe");
+    let _ = crate::syspath::command(explorer).arg(&dir).spawn();
 }
 
 #[cfg(windows)]
@@ -798,11 +802,6 @@ fn do_import_evtx(app: &mut App, ctx: &egui::Context) {
     app.spawn_import(path, append, ctx.clone());
 }
 
-#[cfg(not(windows))]
-fn do_import_evtx(app: &mut App, _ctx: &egui::Context) {
-    app.report("Import is only available on Windows.", true);
-}
-
 #[cfg(windows)]
 fn do_import_bundle(app: &mut App, ctx: &egui::Context) {
     let Some(path) = rfd::FileDialog::new()
@@ -813,11 +812,6 @@ fn do_import_bundle(app: &mut App, ctx: &egui::Context) {
         return;
     };
     app.spawn_import_bundle(path, ctx.clone());
-}
-
-#[cfg(not(windows))]
-fn do_import_bundle(app: &mut App, _ctx: &egui::Context) {
-    app.report("Import is only available on Windows.", true);
 }
 
 /// Write the embedded PowerShell collector to disk for use on hosts that
@@ -843,14 +837,6 @@ fn do_save_collect_script(app: &mut App) {
         ),
         Err(e) => app.report(format!("Couldn't save script: {e}"), true),
     }
-}
-
-#[cfg(not(windows))]
-fn do_save_collect_script(app: &mut App) {
-    app.report(
-        "Saving the collection script is only available on Windows.",
-        true,
-    );
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
@@ -4787,6 +4773,9 @@ fn pad20(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         ui.add_space(20.0);
     });
 }
+
+#[cfg(test)]
+mod menu_tests;
 
 #[cfg(test)]
 mod tests {
