@@ -5,8 +5,8 @@
 # Installs the latest release to %ProgramFiles%\Firebreak and adds a Start
 # Menu shortcut. Firebreak requires administrator rights by design -- every
 # read in its evidence loop (Security log, audit policy, WFP filter table) is
-# admin-bound -- so the shortcut inherits the executable's own manifest and
-# prompts via UAC when launched.
+# admin-bound -- so the executable relaunches itself through UAC when
+# launched (only `firebreak --version` answers without it).
 #
 # The release signature is verified when minisign is available; when it is
 # not, the install continues over HTTPS from GitHub but says so and prints

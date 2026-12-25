@@ -88,9 +88,10 @@ any binary. Signing and publishing are separate, manual steps.
 
 ## Run
 
-Double-click the exe — an embedded `requireAdministrator` manifest brings up
-the UAC prompt (Firebreak needs admin for audit policy, the Security log, and
-WFP access). The app boots straight to the rule table; everything else happens
+Double-click the exe — it relaunches itself through the UAC prompt before
+doing anything else (Firebreak needs admin for audit policy, the Security log,
+and WFP access). `firebreak --version` is the one thing that answers without
+elevation. The app boots straight to the rule table; everything else happens
 on background workers:
 
 1. **First run (auditing off):** the header shows an **Enable connection
@@ -114,7 +115,9 @@ on background workers:
 The same executable is a scriptable CLI on both platforms. It behaves like any
 console program: the shell waits for it, `>` and pipes capture its output, and
 its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (root
-on Linux).
+on Linux); from an unelevated one on Windows it asks through UAC and passes the
+elevated run's exit code back. `firebreak --version` (or `-V`) prints
+`firebreak <version> (<os>)` and needs neither.
 
 ```
 firebreak status [--json]                  collecting? where is the data? since when (Windows)?

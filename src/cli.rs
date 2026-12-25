@@ -487,4 +487,149 @@ mod tests {
         assert_eq!(status(Some(true), true).warning(), None);
         assert!(status(None, false).text().contains("unknown"));
     }
+
+    // `--version` (#42). These live here, with the rest of the command
+    // surface, and read `main`'s parser and `run()` from outside it.
+
+    /// `run()`'s body, whitespace-normalised so a rewrap cannot fail a scan.
+    fn run_body() -> String {
+        let src = include_str!("main.rs");
+        let start = src.find("fn run() -> Result<()> {").unwrap();
+        let end = start + src[start..].find("\nfn run_update(").unwrap();
+        src[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn version_line_names_the_tool_its_version_and_os() {
+        let line = crate::version_line();
+        assert_eq!(
+            line,
+            format!(
+                "firebreak {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            )
+        );
+        if cfg!(windows) {
+            assert!(line.ends_with(" (windows)"), "{line}");
+        } else if cfg!(target_os = "linux") {
+            assert!(line.ends_with(" (linux)"), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_version_flag_is_a_version_query() {
+        use crate::is_version_query;
+        assert!(is_version_query(&["--version"]));
+        assert!(is_version_query(&["-V"]));
+        assert!(!is_version_query::<&str>(&[]));
+        assert!(!is_version_query(&["-v"]));
+        assert!(!is_version_query(&["version"]));
+        assert!(!is_version_query(&["--version", "--json"]));
+        assert!(!is_version_query(&["status", "--version"]));
+        assert!(!is_version_query(&["--version", "--version"]));
+    }
+
+    /// `run()` answers a version query with exactly the version line on
+    /// stdout and returns `Ok` (exit 0) on the spot: before the elevation
+    /// gate, the root check and the store, which are all further down.
+    #[test]
+    fn run_answers_a_lone_version_query_first_and_returns() {
+        let body = run_body();
+        let lead = "fn run() -> Result<()> { \
+                    // The one question answered without privilege, so it comes before the \
+                    // elevation gate, the root check and the store (#42). \
+                    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect(); \
+                    if is_version_query(&argv) { \
+                    outln!(\"{}\", version_line()); \
+                    return Ok(()); \
+                    }";
+        assert!(
+            body.starts_with(lead),
+            "run() opens with:\n{}",
+            &body[..lead.len().min(body.len())]
+        );
+        for later in [
+            "Store::open",
+            "default_db_path",
+            "require_root",
+            "is_elevated()",
+        ] {
+            if let Some(at) = body.find(later) {
+                assert!(at > lead.len(), "{later} comes before the version answer");
+            }
+        }
+    }
+
+    /// `--version` with company is refused rather than answered, so a script
+    /// that asked for something else as well does not get a version line
+    /// instead of what it asked for.
+    #[test]
+    fn version_with_other_arguments_is_refused() {
+        // parse_args_from exits on a refusal, so parse the company and add
+        // the flag as the parser's `"--version" | "-V"` arm would
+        let parse = |argv: &[&str]| crate::parse_args_from(argv.iter().map(|s| s.to_string()));
+        for argv in [&["status"][..], &["status", "--json"], &["rules"], &[]] {
+            let mut a = parse(argv);
+            assert_eq!(crate::check_combination(&a), Ok(()), "{argv:?}");
+            a.version = true;
+            assert_eq!(
+                crate::check_combination(&a),
+                Err("--version takes no other arguments".into()),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// `--help` lists `--version`, and no longer claims --ui-preview and
+    /// --help run unelevated on Windows: they go through UAC like the rest.
+    #[test]
+    fn help_lists_version_as_the_one_unelevated_option() {
+        let src = include_str!("main.rs");
+        let start = src.find("\"--help\" | \"-h\" => {").unwrap();
+        let end = start + src[start..].find("std::process::exit(0);").unwrap();
+        let help = &src[start..end];
+        assert!(
+            help.contains("\\x20 firebreak --version       print the version and exit (also -V)")
+        );
+        assert!(help.contains("All options require elevation except --version.\\n"));
+    }
+
+    /// `--version` answers unelevated only because it is handled first; the
+    /// Windows elevation gate must follow it and come before the argument
+    /// parse and every path behind that (the GUI, --help, --ui-preview,
+    /// --review, the update sweep). A path moved above the gate would run
+    /// without the UAC prompt the asInvoker manifest no longer forces.
+    #[test]
+    fn the_elevation_gate_follows_version_and_precedes_everything_else() {
+        let body = run_body();
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("run() no longer contains {needle:?}"))
+        };
+        let version = at("if is_version_query(&argv)");
+        let gate = at("#[cfg(windows)] { if !elevation::is_elevated() { \
+                       match elevation::relaunch_elevated() { \
+                       Some(code) => std::process::exit(code), None => bail!(");
+        assert!(version < gate, "--version must be answered before the gate");
+        for later in [
+            "parse_args()",
+            "preview::run()",
+            "update::cleanup_old()",
+            "args.review",
+            "run_update(",
+            "Store::open",
+        ] {
+            if later == "Store::open" && !body.contains(later) {
+                continue;
+            }
+            assert!(
+                gate < at(later),
+                "{later} must come after the elevation gate"
+            );
+        }
+    }
 }

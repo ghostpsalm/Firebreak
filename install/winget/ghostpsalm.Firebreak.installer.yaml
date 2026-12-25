@@ -8,7 +8,7 @@ Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/ghostpsalm/Firebreak/releases/download/v0.7.82/firebreak.exe
   InstallerSha256: A922ADBD54134584A54A615B6C6E51C16D27E3B163342325D27D6B8920E1D59C
-  # Firebreak's manifest is requireAdministrator, so it always elevates.
+  # Firebreak relaunches itself through UAC (only --version runs unelevated).
   ElevationRequirement: elevatesSelf
 ManifestType: installer
 ManifestVersion: 1.6.0

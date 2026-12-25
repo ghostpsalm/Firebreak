@@ -38,6 +38,10 @@ use anyhow::{bail, Context, Result};
 use store::Store;
 
 struct Args {
+    /// `--version`/`-V` alongside anything else. On its own it never gets
+    /// this far: `run()` answers it before parsing, so it can do so
+    /// unelevated.
+    version: bool,
     collect: Option<Option<std::path::PathBuf>>,
     enable_only: bool,
     no_ui: bool,
@@ -75,6 +79,7 @@ fn parse_args() -> Args {
 
 fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
     let mut args = Args {
+        version: false,
         collect: None,
         enable_only: false,
         no_ui: false,
@@ -171,13 +176,16 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     std::process::exit(2);
                 }
             },
+            "--version" | "-V" => args.version = true,
             "--help" | "-h" => {
                 outln!(
                     "Firebreak — Observe first. Enforce with confidence.\n\
                      Firewall rule-usage auditor for Windows and Linux.\n\n\
                      USAGE:\n\
                      \x20 firebreak                 open the window\n\
-                     \x20 firebreak <COMMAND> [OPTIONS]\n\n\
+                     \x20 firebreak <COMMAND> [OPTIONS]\n\
+                     \x20 firebreak --version       print the version and exit (also -V). Needs\n\
+                     \x20                           no elevation and touches nothing.\n\n\
                      COMMANDS (both platforms; each also has its older flag spelling):\n\
                      \x20 status [--json]           is this host collecting, since when, and\n\
                      \x20                           where the data lives. Reads only.\n\
@@ -215,7 +223,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      Run without arguments for the app: it boots to the rule table, offers an\n\
                      'Enable connection auditing' button on first run, and on later runs\n\
                      ingests new 5156/5157 events and correlates them to firewall rules.\n\
-                     All options require elevation except --ui-preview and --help.\n\n\
+                     All options require elevation except --version.\n\n\
                      COLLECTION:\n\
                      \x20 --collect [path]  export an offline audit bundle (rules + network\n\
                      \x20                   profiles + filtered Security events) as a .zip for\n\
@@ -307,6 +315,11 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
 /// prose, or asked for `--unused` and got every rule, would read the wrong
 /// answer without noticing.
 fn check_combination(args: &Args) -> Result<(), String> {
+    // A lone --version is answered before parsing, so reaching here with it
+    // set means something came with it.
+    if args.version {
+        return Err("--version takes no other arguments".into());
+    }
     if args.rules_filter != cli::RulesFilter::default() && !args.rules {
         return Err("--unused, --enabled and --direction filter `rules`".into());
     }
@@ -367,7 +380,46 @@ fn main() {
     }
 }
 
+/// What `--version` prints: `firebreak <version> (<os>)`.
+fn version_line() -> String {
+    format!(
+        "firebreak {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    )
+}
+
+/// Exactly `--version` or `-V` and nothing else. Anything more goes the
+/// elevated way and is refused by `check_combination`.
+fn is_version_query<S: AsRef<std::ffi::OsStr>>(argv: &[S]) -> bool {
+    matches!(argv, [a] if a.as_ref() == "--version" || a.as_ref() == "-V")
+}
+
 fn run() -> Result<()> {
+    // The one question answered without privilege, so it comes before the
+    // elevation gate, the root check and the store (#42).
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if is_version_query(&argv) {
+        outln!("{}", version_line());
+        return Ok(());
+    }
+
+    // The binary is manifested asInvoker so that the line above needs no UAC
+    // prompt; this is what keeps everything else elevated, --help and usage
+    // errors included. It must stay ahead of everything below it.
+    #[cfg(windows)]
+    {
+        if !elevation::is_elevated() {
+            match elevation::relaunch_elevated() {
+                Some(code) => std::process::exit(code),
+                None => bail!(
+                    "firebreak must run elevated (audit policy, Security log and WFP access \
+                     all require it). The elevation prompt was declined or unavailable."
+                ),
+            }
+        }
+    }
+
     let args = parse_args();
 
     if args.ui_preview {
@@ -693,10 +745,10 @@ fn run_windows(args: Args) -> Result<()> {
     model::set_vocabulary(model::ScopeVocabulary::windows_profiles());
 
     if !elevation::is_elevated() {
-        // the embedded manifest normally forces a UAC prompt at launch;
-        // this is the fallback when the process was started some other way
-        if elevation::relaunch_elevated() {
-            return Ok(());
+        // run() relaunches elevated before it parses anything; this is the
+        // second guard behind it
+        if let Some(code) = elevation::relaunch_elevated() {
+            std::process::exit(code);
         }
         bail!(
             "firebreak must run elevated (audit policy, Security log and WFP access all \
@@ -1841,5 +1893,19 @@ mod tests {
             .join(" ");
         assert!(body.contains("Firebreak supports ufw, firewalld and raw nftables"));
         assert!(!body.contains("not wired up"));
+    }
+
+    /// What the elevated child is handed is the user's own command line
+    /// after the program name, byte for byte (#42): a path with spaces, an
+    /// escaped quote and a trailing backslash reach it as typed, not as a
+    /// re-quoted reconstruction that the child could parse differently.
+    #[test]
+    fn the_elevated_child_gets_the_arguments_as_typed() {
+        let typed = r#"status --db ".\a b.db"  --collect "C:\out dir\" x\"y"#;
+        for exe in [r#""C:\Program Files\Firebreak\firebreak.exe""#, "firebreak"] {
+            let line: Vec<u16> = format!("{exe} {typed}").encode_utf16().collect();
+            let tail = crate::elevation::args_tail(&line);
+            assert_eq!(String::from_utf16(tail).unwrap(), typed, "{exe}");
+        }
     }
 }

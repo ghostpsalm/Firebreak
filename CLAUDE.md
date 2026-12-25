@@ -244,8 +244,8 @@ SHA-256 rather than implying a check that did not happen.
 Neither script is a packaging afterthought: they exist because Firebreak
 needs privilege, so "download and double-click" cannot work. Linux gets a
 desktop entry (`--install-desktop`, elevating through pkexec at launch);
-Windows gets a Start Menu shortcut whose target carries the
-`requireAdministrator` manifest. The winget manifests are **not** submitted
+Windows gets a Start Menu shortcut to the executable, which relaunches
+itself through UAC (`elevation::relaunch_elevated`). The winget manifests are **not** submitted
 by any script — publishing there is a PR against `microsoft/winget-pkgs` and
 an owner's decision; run `install/winget/refresh.sh` first so the hash
 matches the published asset.
@@ -302,11 +302,18 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
 
 ## Risk profile
 
-- **Requires admin (`requireAdministrator` manifest) by design**, not
-  oversight — `docs/least-privilege.md` is the standing survey of why:
+- **Requires admin by design**, not oversight — `docs/least-privilege.md`
+  is the standing survey of why:
   every read in the evidence loop (Security log, audit policy, WFP filter
   enum, the ACL-protected local DB) is admin-bound. Don't "fix" this
   without reading that doc first; it's a considered verdict, not drift.
+  The one exception is `--version` (#42, owner decision): the manifest is
+  `asInvoker` so it can answer without a UAC prompt, and the first thing
+  `run()` does after it is relaunch elevated — before `parse_args`, so
+  `--help`, usage errors and the GUI stay elevated too. Nothing may move
+  above that gate (a test pins its position). The relaunch hands the child
+  the untouched tail of `GetCommandLineW` and the current directory, never
+  re-quoted arguments: the elevated run must see exactly what was typed.
   Linux needs root for the same reason: ufw's rule files, the iptables
   counters and `/proc/<pid>/exe` for other users' processes. Without it
   process attribution *silently shrinks* rather than failing, which is why
