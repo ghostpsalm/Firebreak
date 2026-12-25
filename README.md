@@ -29,10 +29,20 @@ administrator rights.
 - **Verified** on Server 2022 Datacenter (Desktop Experience, domain-joined):
   the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
   filters in under half a second.
-- **Not yet verified:** a full collection run on Server, the window on Server
-  Core, and the window on a VM without a GPU. The window needs an OpenGL
-  context. Without one, use the command line (`firebreak report`,
-  `firebreak rules`), which needs no display.
+- **Not yet verified:** a full collection run on Server (enable, events,
+  report), including the direction mapping of real audit events (#9); the
+  window on Server, whether Desktop Experience, Server Core or a VM without a
+  GPU; and the command line's console behaviour on any Windows host: that the
+  shell waits for it, that redirects and exit codes work, that no console
+  window flashes, and that the output encoding is right.
+- **Server Core or no display:** the window needs an OpenGL context, so use
+  the command line instead, from an elevated shell. It needs no display.
+  `firebreak enable` starts collection, `firebreak status` shows whether it is
+  still on when you come back, and `firebreak report` and `firebreak rules`
+  read the results. Or run `firebreak collect` on the server and review the
+  bundle on another machine: `firebreak review <bundle>` prints it, and
+  `firebreak --review <bundle>` opens it in the window. If the window
+  fails to open, Firebreak prints this route with the error.
 - **Before enabling auditing on a busy server** (a domain controller, a
   management or cluster-orchestration host), weigh the Security log. Connection
   auditing records every allowed and blocked connection. Firebreak raises the

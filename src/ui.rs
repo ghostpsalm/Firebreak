@@ -1569,6 +1569,9 @@ mod paint;
 #[cfg(test)]
 mod fit_tests;
 
+#[cfg(test)]
+mod window_hint_tests;
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
@@ -1712,7 +1715,19 @@ fn native_options() -> eframe::NativeOptions {
 fn open_window(app: eframe::AppCreator<'static>) -> anyhow::Result<()> {
     crate::console::release_owned_console();
     eframe::run_native("firebreak", native_options(), app)
-        .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+        .map_err(|e| anyhow::anyhow!(window_failure_hint(&e.to_string())))
+}
+
+/// What to say when the window cannot open. On Server Core or a GPU-less VM
+/// there may be no OpenGL context, and the bare eframe error does not say
+/// that the command line covers the same ground without a display (#34).
+fn window_failure_hint(err: &str) -> String {
+    format!(
+        "could not open the window (eframe error: {err}). On Server Core or a VM \
+         without OpenGL, use the command line: firebreak enable, firebreak status, \
+         firebreak report, firebreak rules; or firebreak collect and review the \
+         bundle on another machine."
+    )
 }
 
 pub fn run_live(db_path: PathBuf) -> anyhow::Result<()> {
