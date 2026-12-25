@@ -537,6 +537,9 @@ pub struct App {
     /// scratch DB for the current .evtx import session (persists across
     /// "Add" imports so multiple machines can be reviewed together)
     import_db: Option<PathBuf>,
+    /// Whether the window has been checked against the monitor it opened on
+    /// (see [`fit_window`]). Once only: after that the size is the user's.
+    fitted_to_monitor: bool,
     /// When the counters were last read, for the repeating refresh.
     #[cfg(target_os = "linux")]
     last_read: std::time::Instant,
@@ -624,6 +627,7 @@ impl App {
             logo: None,
             logo_large: None,
             import_db: None,
+            fitted_to_monitor: false,
             #[cfg(target_os = "linux")]
             last_read: std::time::Instant::now(),
         }
@@ -1562,6 +1566,9 @@ impl App {
 
 mod paint;
 
+#[cfg(test)]
+mod fit_tests;
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
@@ -1569,8 +1576,65 @@ impl eframe::App for App {
         self.poll_apply(ctx);
         #[cfg(target_os = "linux")]
         self.maybe_auto_refresh(ctx);
+        self.fit_to_monitor(ctx);
         paint::window(self, ctx);
     }
+}
+
+impl App {
+    /// Shrink and centre the window, once, if its opening size does not fit
+    /// the monitor. Waits for the first frame that knows the monitor size —
+    /// nothing reports it before the window exists.
+    fn fit_to_monitor(&mut self, ctx: &egui::Context) {
+        if self.fitted_to_monitor {
+            return;
+        }
+        let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
+            return;
+        };
+        self.fitted_to_monitor = true;
+        if let Some(fit) = fit_window(monitor) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(fit.min));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit.size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(fit.pos));
+        }
+    }
+}
+
+/// The size the window asks for, in points.
+const WINDOW_SIZE: Vec2 = Vec2::new(1460.0, 900.0);
+/// The smallest the window may be resized to, in points.
+const WINDOW_MIN: Vec2 = Vec2::new(1000.0, 620.0);
+/// What the desktop keeps for itself around the window. The window is
+/// centred, so each side gets half: room for a 72px Ubuntu dock on either
+/// side, and for a 32px GNOME top bar or a 48px Windows taskbar at top or
+/// bottom. winit cannot report the real work area, and Wayland cannot report
+/// anything before the window opens, so this is an allowance, not a reading.
+const WINDOW_RESERVE: Vec2 = Vec2::new(144.0, 112.0);
+
+/// Geometry that keeps the window, title bar included, on a small monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowFit {
+    min: Vec2,
+    size: Vec2,
+    pos: egui::Pos2,
+}
+
+/// `None` when the opening size already fits the monitor's work area, so a
+/// window that fits is left exactly as the OS placed it. The title bar is
+/// drawn by us (`with_decorations(false)`), so an oversized window loses
+/// the only way to move it.
+fn fit_window(monitor: Vec2) -> Option<WindowFit> {
+    let usable = (monitor - WINDOW_RESERVE).max(Vec2::splat(1.0));
+    if WINDOW_SIZE.x <= usable.x && WINDOW_SIZE.y <= usable.y {
+        return None;
+    }
+    let size = WINDOW_SIZE.min(usable);
+    Some(WindowFit {
+        min: WINDOW_MIN.min(size),
+        size,
+        pos: ((monitor - size) / 2.0).max(Vec2::ZERO).to_pos2(),
+    })
 }
 
 // ---- entry points ----
@@ -1632,8 +1696,8 @@ fn native_options() -> eframe::NativeOptions {
     let s = render_scale();
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1460.0 * s, 900.0 * s])
-            .with_min_inner_size([1000.0 * s, 620.0 * s])
+            .with_inner_size(WINDOW_SIZE * s)
+            .with_min_inner_size(WINDOW_MIN * s)
             .with_decorations(false) // custom title bar (see paint::titlebar)
             .with_resizable(true)
             .with_icon(std::sync::Arc::new(app_icon()))

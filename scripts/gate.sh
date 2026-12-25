@@ -27,10 +27,26 @@ if command -v cargo >/dev/null 2>&1; then
 else
     missing+=("cargo (Rust toolchain — https://rustup.rs)")
 fi
+# The release-build glibc check's tests compile pinned-version shared objects
+# and read them back.
+if [[ "${OS:-}" != "Windows_NT" ]]; then
+    command -v cc >/dev/null 2>&1 || missing+=("cc (a C compiler, for scripts/release-build-test.sh)")
+    command -v objdump >/dev/null 2>&1 || missing+=("objdump (binutils, for scripts/release-build-test.sh)")
+fi
 command -v deno >/dev/null 2>&1 || missing+=("deno (the collector under server/ — see server/README.md)")
 if (( ${#missing[@]} )); then
     echo "!! the gate cannot run — missing:" >&2
     printf '!!   - %s\n' "${missing[@]}" >&2
+    exit 1
+fi
+
+# Windows PowerShell 5.1 reads a BOM-less .ps1 as Windows-1252, so an em
+# dash's 0x94 becomes a closing quote and `powershell -File` fails to parse
+# (#40). ASCII rather than a BOM: a BOM is invisible in review and editors
+# strip it.
+echo "== powershell scripts are ASCII =="
+if LC_ALL=C grep -rn --include='*.ps1' --exclude-dir=target --exclude-dir=.git $'[\x80-\xff]' .; then
+    echo "!! non-ASCII in a .ps1 — Windows PowerShell 5.1 reads BOM-less scripts as Windows-1252 (#40)" >&2
     exit 1
 fi
 
@@ -76,5 +92,14 @@ echo "== receiver (server/receiver) =="
     deno check main.ts
     deno test --allow-read --allow-write --allow-env
 )
+
+# The glibc baseline check is what keeps a published Linux binary loadable on
+# older distros (#41). It only runs at release time, so without this a broken
+# check would go unnoticed until the release it failed to stop. Linux-only:
+# the release build, and the glibc it checks, are Linux things.
+if [[ "${OS:-}" != "Windows_NT" ]]; then
+    echo "== release-build glibc check =="
+    ./scripts/release-build-test.sh
+fi
 
 echo "== gate passed =="

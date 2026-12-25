@@ -83,7 +83,7 @@ pub fn set_auditing(state: AuditState) -> Result<()> {
     match set_auditing_api(state) {
         Ok(()) => Ok(()),
         Err(e) => {
-            eprintln!("AuditSetSystemPolicy failed ({e:#}); falling back to auditpol.exe");
+            errln!("AuditSetSystemPolicy failed ({e:#}); falling back to auditpol.exe");
             set_auditing_subprocess(state)
         }
     }
@@ -166,7 +166,7 @@ pub fn security_log_max_bytes() -> Result<u64> {
     match security_log_max_bytes_api() {
         Ok(n) => Ok(n),
         Err(e) => {
-            eprintln!("EvtGetChannelConfigProperty failed ({e:#}); falling back to wevtutil");
+            errln!("EvtGetChannelConfigProperty failed ({e:#}); falling back to wevtutil");
             security_log_max_bytes_subprocess()
         }
     }
@@ -243,7 +243,7 @@ pub fn set_security_log_max_bytes(bytes: u64) -> Result<()> {
     match set_security_log_max_bytes_api(bytes) {
         Ok(()) => Ok(()),
         Err(e) => {
-            eprintln!("EvtSetChannelConfigProperty failed ({e:#}); falling back to wevtutil");
+            errln!("EvtSetChannelConfigProperty failed ({e:#}); falling back to wevtutil");
             set_security_log_max_bytes_subprocess(bytes)
         }
     }

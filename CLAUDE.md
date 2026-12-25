@@ -272,6 +272,12 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
   release decision, never bundled into a feature commit. Multi-step work
   is numbered inline, e.g. `#7 de-PowerShell (1/n): ...` / `(2/n): ...`.
   No AI attribution trailers.
+- **CLI output goes through the `console` macros** (`outln!`, `out!`,
+  `errln!`, `err!`), never a bare `println!`: on Windows they fold
+  Firebreak's own punctuation to ASCII when the stream is not a console,
+  because PowerShell reads a pipe as the OEM code page (#47). JSON goes
+  through `console::out_raw`, unfolded. A new glyph goes into
+  `console::fold_char`; the source-scan tests in `console.rs` enforce both.
 - **Tests are inline**, `#[cfg(test)] mod tests` at the bottom of the file
   they cover, not a separate `tests/` tree.
 - **Dead code is deleted, not `#[allow]`ed** — with two known, deliberate
@@ -285,6 +291,14 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
   `[profile.release]`: fat LTO, one codegen unit, `panic = "abort"`) — the
   Security-log XML parsing and SQLite ingest hot paths and UI frame times
   matter more than a few extra MB on disk.
+- **Published binaries come only from `./scripts/release-build.sh`**, never
+  from a plain `cargo build` on a workstation. v0.7.82 was built that way,
+  needed glibc 2.43, and would not start on Ubuntu 24.04, Debian or RHEL 9
+  (#41). The script links Linux against a glibc 2.31 baseline with
+  cargo-zigbuild and fails if the binary asks for anything newer. Don't
+  raise `GLIBC_BASELINE` without updating `README.md` and `install/README.md`,
+  and don't drop the check. `scripts/release-build-test.sh` tests it,
+  and the gate runs that on Linux.
 
 ## Risk profile
 

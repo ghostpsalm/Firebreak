@@ -13,10 +13,18 @@
 #   windres, a native cc, and Deno 2 for server/receiver. scripts/gate.sh fails
 #   if any of them is missing. Running the app itself needs root and a real
 #   firewall, so it is not done on a fleet VM.
+#
+#   Release build (scripts/release-build.sh, #41): zig and cargo-zigbuild link
+#   the Linux binary against a pinned old glibc, and the Windows link needs
+#   winpthreads' libpthread.a. That path goes in the per-target variable, never
+#   a global RUSTFLAGS, which would override it. The gate only runs clippy for
+#   Windows and never links, so fleet.factory.gateEnv does not need it.
 { pkgs, ... }:
 {
   fleet.toolchains.rust.enable = true;
   fleet.toolchains.mingw.enable = true;
   fleet.rust.targets = [ "x86_64-pc-windows-gnu" ];
-  environment.systemPackages = [ pkgs.deno ];
+  environment.systemPackages = [ pkgs.deno pkgs.zig pkgs.cargo-zigbuild ];
+  environment.sessionVariables.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS =
+    "-Lnative=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib";
 }

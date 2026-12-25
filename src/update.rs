@@ -91,7 +91,7 @@ fn fetch_json(url: &str) -> Result<Vec<u8>> {
     match crate::winhttp::get(url, "Accept: application/vnd.github+json") {
         Ok(body) => Ok(body),
         Err(e) => {
-            eprintln!("WinHTTP update check failed ({e:#}); falling back to PowerShell");
+            errln!("WinHTTP update check failed ({e:#}); falling back to PowerShell");
             latest_tag_subprocess_bytes(url)
         }
     }
@@ -210,7 +210,7 @@ pub fn download_and_install_with(progress: &(dyn Fn(Progress) + Sync)) -> Result
     // launcher, never a reason to fail an update that already succeeded.
     #[cfg(target_os = "linux")]
     if let Err(e) = crate::desktop::install_at(&exe) {
-        eprintln!("update installed; the desktop entry was not refreshed: {e:#}");
+        errln!("update installed; the desktop entry was not refreshed: {e:#}");
     }
 
     Ok(exe)
@@ -244,7 +244,7 @@ fn fetch(url: &str) -> Result<Vec<u8>> {
     match crate::winhttp::get(url, "") {
         Ok(bytes) => Ok(bytes),
         Err(e) => {
-            eprintln!("WinHTTP fetch failed ({e:#}); falling back to PowerShell");
+            errln!("WinHTTP fetch failed ({e:#}); falling back to PowerShell");
             let dest = crate::syspath::scratch_path("fetch", "bin");
             let _ = std::fs::remove_file(&dest);
             let script = format!(

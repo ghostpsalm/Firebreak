@@ -37,7 +37,7 @@ const EVENTS_ENTRY_CAP: u64 = 1024 * 1024 * 1024;
 /// The PowerShell fallback collector, kept embedded so the script a user
 /// hands out always matches the parser in their build. Only the Windows UI
 /// hands it out.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const COLLECT_PS1: &str = include_str!("../assets/collect.ps1");
 
 #[derive(Serialize, Deserialize)]
@@ -939,5 +939,20 @@ mod tests {
         };
         assert!(err.contains("newer"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The user saves this script and runs it as a file; Windows PowerShell
+    /// 5.1 reads a BOM-less file as Windows-1252, so any non-ASCII byte can
+    /// break the parse (#40).
+    #[test]
+    fn collect_script_is_ascii() {
+        assert!(COLLECT_PS1.is_ascii());
+    }
+
+    /// Same failure mode for the installer when it is downloaded and run
+    /// with `powershell -File` rather than piped through `iex` (#40).
+    #[test]
+    fn install_script_is_ascii() {
+        assert!(include_str!("../install/install.ps1").is_ascii());
     }
 }
