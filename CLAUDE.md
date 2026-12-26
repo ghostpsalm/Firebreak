@@ -157,7 +157,9 @@ strips it, so keep both readers on that function.
 - **Review mode is read-only, and not merely as a courtesy.** A bundle's rule
   names belong to the machine it came from; Windows names are InstanceIDs, so
   applying them here could edit a *local* rule that happens to share a name.
-  `App::read_only` blocks apply, enable, stop and reviewed marks, and a band
+  `App::read_only` blocks staging, apply, enable, stop and reviewed marks,
+  and the header drops Stop and Refresh now for the bundle's own snapshot
+  time; a band
   names the source host so a review window is never mistaken for a live one.
 - **The bundle carries its own `ScopeVocabulary`**, and review mode *adopts*
   it (`model::adopt_vocabulary`) rather than `set_vocabulary`'s first-call-
