@@ -9,7 +9,11 @@
 #
 # What it will not do: install something it could not check. If minisign or
 # rsign is present the release signature is verified against the key pinned
-# below and a mismatch aborts. If neither is present the install continues —
+# below and a mismatch aborts. If neither is present, the download is
+# compared against the SHA-256 digest GitHub publishes for the release asset
+# and a mismatch aborts. That proves the file arrived intact, not that
+# Firebreak's author signed it, and the output says which check ran. If
+# neither is possible either, the install continues —
 # refusing would only push people to `curl | sh` something worse — but it
 # says so plainly and prints the SHA-256 to compare against the release page.
 #
@@ -67,8 +71,29 @@ TMP="$(mktemp -d)"
 # shellcheck disable=SC2064
 trap "rm -rf '$TMP'" EXIT INT TERM
 
+# Ask which release is latest first and download that exact tag, so the
+# digest describes the file fetched even if a release lands in between. The
+# API reply is parsed with awk rather than jq, which is not on every box. An
+# asset's "name" precedes its "digest", and a quote inside a JSON string is
+# escaped, so neither pattern can match inside the release notes.
 BASE="https://github.com/$REPO/releases/latest/download"
-say "Downloading the latest Firebreak…"
+TAG=""
+DIGEST=""
+if API="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null)"; then
+    TAG="$(printf '%s' "$API" | tr ',' '\n' \
+        | sed -n 's/^[[:space:]{]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    DIGEST="$(printf '%s' "$API" | tr ',' '\n' | awk -v want="$ASSET" '
+        /^[[:space:]{]*"name":[[:space:]]*"[^"]*"/ {
+            n = $0; sub(/^[[:space:]{]*"name":[[:space:]]*"/, "", n); sub(/".*/, "", n)
+        }
+        /^[[:space:]]*"digest":[[:space:]]*"sha256:[0-9a-f]+"/ && n == want {
+            d = $0; sub(/.*"sha256:/, "", d); sub(/".*/, "", d); print d; exit
+        }')"
+    [ -n "$TAG" ] && BASE="https://github.com/$REPO/releases/download/$TAG"
+fi
+# Anything but 64 hex digits is not a digest to trust a comparison with.
+printf '%s' "$DIGEST" | grep -Eq '^[0-9a-f]{64}$' || DIGEST=""
+say "Downloading Firebreak ${TAG:-(latest)}…"
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET" "$BASE/$ASSET" \
     || die "could not download $BASE/$ASSET"
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/$ASSET.minisig" "$BASE/$ASSET.minisig" \
@@ -89,14 +114,27 @@ if [ -n "$VERIFIER" ] && [ -f "$TMP/$ASSET.minisig" ]; then
 This is what that check is for: do not run the downloaded file."
     say "Signature verified."
 else
-    say ""
-    say "NOT VERIFIED: neither minisign nor rsign is installed, so the release"
-    say "signature was not checked. The download came over HTTPS from GitHub."
+    HASH=""
     if command -v sha256sum >/dev/null 2>&1; then
-        say "SHA-256 of what was downloaded — compare it against the release page:"
-        sha256sum "$TMP/$ASSET" | awk '{print "  " $1}'
+        HASH="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
     fi
-    say "To check properly: install minisign and re-run this script."
+    say ""
+    if [ -n "$DIGEST" ] && [ -n "$HASH" ]; then
+        [ "$HASH" = "$DIGEST" ] || die "the download does NOT match the SHA-256 GitHub publishes for $TAG ($DIGEST) — refusing to install it.
+Do not run the downloaded file."
+        say "DIGEST MATCHED (signature not checked): the download matches the SHA-256"
+        say "GitHub publishes for $TAG. That proves it arrived intact. It does not"
+        say "prove Firebreak's author signed it: install minisign for that check."
+    else
+        say "NOT VERIFIED: neither minisign nor rsign is installed, and no published"
+        say "digest could be compared, so nothing was checked. The download came over"
+        say "HTTPS from GitHub."
+        if [ -n "$HASH" ]; then
+            say "SHA-256 of what was downloaded — compare it against the release page:"
+            say "  $HASH"
+        fi
+        say "To check properly: install minisign and re-run this script."
+    fi
     say ""
 fi
 
