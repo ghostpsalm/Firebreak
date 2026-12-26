@@ -14,6 +14,11 @@
 //! from that console if this process is its only user. A console shared with
 //! a shell is kept, so a window opened from a terminal still prints its
 //! errors there.
+//!
+//! An unelevated run hands itself to an elevated copy, which Windows always
+//! gives a console of its own. That copy's stdout and stderr are pointed at
+//! pipes back to the caller (`elevation::attach_relay`), so its output takes
+//! the pipe path below and is folded like any redirect.
 
 /// Whether this process is the only one attached to its console, which
 /// means Windows created the console for it (an Explorer or Start Menu

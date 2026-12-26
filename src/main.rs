@@ -69,6 +69,8 @@ struct Args {
     report_cmd: bool,
 }
 
+/// Windows parses through `launch`, which also reads the relay argument.
+#[cfg(not(windows))]
 fn parse_args() -> Args {
     parse_args_from(std::env::args().skip(1))
 }
@@ -171,13 +173,21 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     std::process::exit(2);
                 }
             },
+            // Answered here, before any privilege check or store access, so
+            // it needs neither on either platform (#42).
+            "--version" | "-V" => {
+                outln!("{}", version_line());
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 outln!(
                     "Firebreak — Observe first. Enforce with confidence.\n\
                      Firewall rule-usage auditor for Windows and Linux.\n\n\
                      USAGE:\n\
                      \x20 firebreak                 open the window\n\
-                     \x20 firebreak <COMMAND> [OPTIONS]\n\n\
+                     \x20 firebreak <COMMAND> [OPTIONS]\n\
+                     \x20 firebreak --version, -V   print the version and exit. Needs no\n\
+                     \x20                           privileges on either platform.\n\n\
                      COMMANDS (both platforms; each also has its older flag spelling):\n\
                      \x20 status [--json]           is this host collecting, since when, and\n\
                      \x20                           where the data lives. Reads only.\n\
@@ -215,7 +225,9 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      Run without arguments for the app: it boots to the rule table, offers an\n\
                      'Enable connection auditing' button on first run, and on later runs\n\
                      ingests new 5156/5157 events and correlates them to firewall rules.\n\
-                     All options require elevation except --ui-preview and --help.\n\n\
+                     Everything except --help and --version runs elevated. Started from an\n\
+                     unelevated shell, it asks for elevation (UAC) and relays the elevated\n\
+                     run's output and exit code back to that shell.\n\n\
                      COLLECTION:\n\
                      \x20 --collect [path]  export an offline audit bundle (rules + network\n\
                      \x20                   profiles + filtered Security events) as a .zip for\n\
@@ -244,12 +256,12 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20 --export-support  write a diagnostic bundle to the Desktop: audit\n\
                      \x20                   state, rules, filters, and an event attribution\n\
                      \x20                   probe. Review/redact before sharing.\n\
-                     \x20 --ui-preview      open the UI with mock data (no elevation needed).\n\n\
+                     \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
                      REVIEW (both platforms):\n\
                      \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
                      \x20                   it describes another machine, so nothing in that\n\
                      \x20                   window can change this host's firewall. Needs no\n\
-                     \x20                   privileges. Add --no-ui for a text report instead.\n\n\
+                     \x20                   privileges on Linux. Add --no-ui for a text report.\n\n\
                      DESKTOP (Linux):\n\
                      \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
                      \x20                   from the application menu. It asks for authorisation\n\
@@ -367,7 +379,110 @@ fn main() {
     }
 }
 
+/// What `--version` prints: `firebreak <version> (<os>)`.
+fn version_line() -> String {
+    format!(
+        "firebreak {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    )
+}
+
+impl Args {
+    /// Whether this run ends in a window rather than printed output. Mirrors
+    /// the order `run` and `run_windows` take, where a plain run (and
+    /// anything no earlier branch claims) boots to the window.
+    #[cfg(any(windows, test))]
+    fn opens_window(&self) -> bool {
+        if self.ui_preview {
+            return true;
+        }
+        if self.review.is_some() {
+            return !self.no_ui;
+        }
+        ![
+            self.check_update || self.update,
+            self.telemetry.is_some(),
+            self.status,
+            self.rules,
+            self.dump_filters,
+            self.export_support,
+            self.collect.is_some(),
+            self.restore_audit,
+            self.reset,
+            self.enable_only,
+            self.no_ui,
+        ]
+        .contains(&true)
+    }
+}
+
+/// What `run` does with this process on Windows, decided before anything
+/// else happens. Kept apart from `run` so the decision is tested from
+/// either host.
+#[cfg(any(windows, test))]
+enum Launch<'a> {
+    /// Elevated already: go ahead.
+    Run(Args),
+    /// Unelevated: hand the run to an elevated copy and relay it.
+    Relay { opens_window: bool },
+    /// The elevated copy: attach to the caller's pipes, then parse `rest`.
+    /// Parsed only after attaching, so even a usage error reaches the caller.
+    Attach {
+        name: &'a str,
+        rest: &'a [std::ffi::OsString],
+    },
+    /// A relay argument in a process that is not elevated. It never
+    /// relaunches again: it refuses.
+    Refuse,
+}
+
+#[cfg(any(windows, test))]
+fn launch(argv: &[std::ffi::OsString], elevated: bool) -> Launch<'_> {
+    match elevation::split_relay_arg(argv) {
+        Some(_) if !elevated => Launch::Refuse,
+        Some((name, rest)) => Launch::Attach { name, rest },
+        None => {
+            // `--help`, `--version` and usage errors exit in here, unelevated.
+            let args = parse_args_from(lossy(argv));
+            if elevated {
+                Launch::Run(args)
+            } else {
+                Launch::Relay {
+                    opens_window: args.opens_window(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn lossy(argv: &[std::ffi::OsString]) -> impl Iterator<Item = String> + '_ {
+    argv.iter().map(|a| a.to_string_lossy().into_owned())
+}
+
 fn run() -> Result<()> {
+    // `--help`, `--version` and usage errors are answered inside parsing and
+    // exit there, unelevated. On Windows the binary is manifested asInvoker
+    // for exactly that, so this gate is what keeps every other path elevated:
+    // an unelevated process hands the run to an elevated copy and relays it,
+    // and never reads or writes evidence itself (#42). It must stay ahead of
+    // everything below it.
+    #[cfg(windows)]
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let args = match launch(&argv, elevation::is_elevated()) {
+        Launch::Run(args) => args,
+        Launch::Relay { opens_window } => {
+            std::process::exit(elevation::run_elevated_relay(opens_window)?)
+        }
+        Launch::Attach { name, rest } => {
+            elevation::attach_relay(name)?;
+            parse_args_from(lossy(rest))
+        }
+        Launch::Refuse => bail!("{}", elevation::DECLINED),
+    };
+    #[cfg(not(windows))]
     let args = parse_args();
 
     if args.ui_preview {
@@ -692,12 +807,9 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
 fn run_windows(args: Args) -> Result<()> {
     model::set_vocabulary(model::ScopeVocabulary::windows_profiles());
 
+    // run() hands an unelevated Windows run to an elevated copy before it
+    // gets here; this is the second guard behind it, and refuses.
     if !elevation::is_elevated() {
-        // the embedded manifest normally forces a UAC prompt at launch;
-        // this is the fallback when the process was started some other way
-        if elevation::relaunch_elevated() {
-            return Ok(());
-        }
         bail!(
             "firebreak must run elevated (audit policy, Security log and WFP access all \
              require it). The elevation prompt was declined or unavailable."
@@ -1256,7 +1368,9 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{audit_off_notice, parse_args_from, printable_or_blank};
+    use super::{
+        audit_off_notice, launch, parse_args_from, printable_or_blank, version_line, Launch,
+    };
 
     #[test]
     fn dump_blanks_binary_provider_data_but_keeps_text() {
@@ -1841,5 +1955,144 @@ mod tests {
             .join(" ");
         assert!(body.contains("Firebreak supports ufw, firewalld and raw nftables"));
         assert!(!body.contains("not wired up"));
+    }
+
+    /// Runs `parse_args_from` over `FB_PARSE_ARGS` (one argument per line)
+    /// in a process of its own, for the arguments that answer and exit
+    /// during parsing. Inert unless a test below started it.
+    #[test]
+    #[ignore = "run as a child by the parse-and-exit tests"]
+    fn parse_and_exit_child() {
+        let Ok(argv) = std::env::var("FB_PARSE_ARGS") else {
+            return;
+        };
+        parse_args_from(argv.lines().map(String::from));
+        std::process::exit(99); // parsing returned instead of exiting
+    }
+
+    /// `(exit code, stdout, stderr)` of parsing `argv` in a child.
+    fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "tests::parse_and_exit_child",
+            ])
+            .env("FB_PARSE_ARGS", argv.join("\n"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("re-running this test binary as a child");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn the_version_line_names_the_version_and_the_os() {
+        assert_eq!(
+            version_line(),
+            format!(
+                "firebreak {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            )
+        );
+        assert!(version_line().starts_with("firebreak 0."));
+    }
+
+    /// #42: `--version` and `-V` print the version line to stdout and exit
+    /// 0 from inside parsing, ahead of the elevation gate and the store.
+    #[test]
+    fn version_prints_the_version_line_and_exits_0() {
+        for flag in ["--version", "-V"] {
+            let (code, stdout, stderr) = parse_in_child(&[flag]);
+            assert_eq!(code, Some(0), "{flag}: {stdout}{stderr}");
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.ends_with(&version_line()) && l.contains("firebreak ")),
+                "{flag}: stdout was {stdout:?}"
+            );
+            assert!(!stderr.contains("unknown argument"), "{flag}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn help_lists_version() {
+        let (code, stdout, _) = parse_in_child(&["--help"]);
+        assert_eq!(code, Some(0));
+        assert!(stdout.contains("--version, -V"), "{stdout}");
+        // C5: the elevation line must not claim something false on Linux.
+        assert!(stdout.contains("Everything except --help and --version runs elevated"));
+        assert!(!stdout.contains("except --ui-preview and --help"));
+    }
+
+    /// The elevated copy is shown normally only when it opens a window; a
+    /// CLI run's copy is hidden and its output comes back over the relay.
+    #[test]
+    fn only_the_window_paths_open_a_window() {
+        for argv in [
+            &[][..],
+            &["--ui-preview"],
+            &["--review", "b.zip"],
+            &["--db", "x.db"],
+            &["--no-telemetry"],
+        ] {
+            assert!(parse(argv).opens_window(), "{argv:?}");
+        }
+        for argv in [
+            &["status"][..],
+            &["rules"],
+            &["report"],
+            &["--no-ui"],
+            &["review", "b.zip"],
+            &["--review", "b.zip", "--no-ui"],
+            &["enable"],
+            &["restore"],
+            &["collect"],
+            &["--reset"],
+            &["--dump-filters"],
+            &["--export-support"],
+            &["--check-update"],
+            &["--update"],
+            &["--telemetry", "status"],
+        ] {
+            assert!(!parse(argv).opens_window(), "{argv:?}");
+        }
+    }
+
+    /// The Windows gate (#42, C4): an unelevated run is relayed, never run
+    /// here; an elevated one runs; the relay argument is honoured only by an
+    /// elevated process. `run` does exactly what this returns.
+    #[test]
+    fn only_an_elevated_process_runs_and_an_unelevated_one_relays() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        for (argv, window) in [(os(&[]), true), (os(&["status", "--json"]), false)] {
+            match launch(&argv, false) {
+                Launch::Relay { opens_window } => assert_eq!(opens_window, window, "{argv:?}"),
+                _ => panic!("unelevated {argv:?} must be relayed"),
+            }
+            match launch(&argv, true) {
+                Launch::Run(args) => assert_eq!(args.status, !window),
+                _ => panic!("elevated {argv:?} must run"),
+            }
+        }
+        let relayed = os(&[
+            crate::elevation::RELAY_FLAG,
+            "firebreak-relay-7-00000000deadbeef",
+            "status",
+        ]);
+        match launch(&relayed, true) {
+            Launch::Attach { name, rest } => {
+                assert_eq!(name, "firebreak-relay-7-00000000deadbeef");
+                assert_eq!(rest, &os(&["status"])[..]);
+            }
+            _ => panic!("the elevated copy must attach"),
+        }
+        assert!(matches!(launch(&relayed, false), Launch::Refuse));
     }
 }
