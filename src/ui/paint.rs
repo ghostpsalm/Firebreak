@@ -1546,6 +1546,9 @@ fn update_box(app: &mut App, ctx: &egui::Context) {
     let busy = (t::FAINT(), t::CHROME(), t::BORDER_LIGHT());
     let bad = (t::DESTRUCTIVE(), t::FAIL_BG(), t::FAIL_BORDER());
 
+    #[cfg(target_os = "linux")]
+    let packaged = crate::update::package_manager();
+
     let view: View = {
         let st = app.update.lock().unwrap();
         match &*st {
@@ -1577,6 +1580,21 @@ fn update_box(app: &mut App, ctx: &egui::Context) {
                 latest: Latest::Same(v.clone()),
                 progress: None,
                 button: Some(("Check again".into(), Some(Act::Check))),
+            },
+            // Installed from a package: apt, dnf or pacman owns the binary,
+            // so the dialog reports the release and says how to get it, with
+            // no button that would replace a file the package owns (#45).
+            #[cfg(target_os = "linux")]
+            UpdateState::Available(rel) if packaged.is_some() => View {
+                glyph: BadgeGlyph::Down,
+                badge: attn,
+                title: "Update available".into(),
+                subtitle: packaged
+                    .map(|m| m.instruction(&rel.latest))
+                    .unwrap_or_default(),
+                latest: Latest::Newer(rel.latest.clone()),
+                progress: None,
+                button: None,
             },
             UpdateState::Available(rel) if crate::update::signing_configured() => View {
                 glyph: BadgeGlyph::Down,

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Shipped by Firebreak's package. Runs as root under pkexec, started by
+# /usr/libexec/firebreak-launch: takes the session's DISPLAY, WAYLAND_DISPLAY,
+# XDG_RUNTIME_DIR and XAUTHORITY as its first four arguments, exports them,
+# and runs the fixed binary with the rest. Nothing else is taken from the
+# caller.
+set -eu
+if [ "$#" -lt 4 ]; then
+    echo "usage: firebreak-elevated DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XAUTHORITY [ARGS...]" >&2
+    exit 2
+fi
+for var in DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XAUTHORITY; do
+    if [ -n "$1" ]; then
+        export "$var=$1"
+    else
+        unset "$var"
+    fi
+    shift
+done
+exec /usr/bin/firebreak "$@"

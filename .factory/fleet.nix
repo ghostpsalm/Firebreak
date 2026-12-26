@@ -19,12 +19,13 @@
 #   winpthreads' libpthread.a. That path goes in the per-target variable, never
 #   a global RUSTFLAGS, which would override it. The gate only runs clippy for
 #   Windows and never links, so fleet.factory.gateEnv does not need it.
+#   nfpm then packages that Linux binary as .deb, .rpm and Arch (#45).
 { pkgs, ... }:
 {
   fleet.toolchains.rust.enable = true;
   fleet.toolchains.mingw.enable = true;
   fleet.rust.targets = [ "x86_64-pc-windows-gnu" ];
-  environment.systemPackages = [ pkgs.deno pkgs.zig pkgs.cargo-zigbuild ];
+  environment.systemPackages = [ pkgs.deno pkgs.zig pkgs.cargo-zigbuild pkgs.nfpm ];
   environment.sessionVariables.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS =
     "-Lnative=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib";
 }

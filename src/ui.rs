@@ -993,7 +993,7 @@ impl App {
                     }
                 };
                 match crate::update::download_and_install_with(&sink) {
-                    Ok(exe) => UpdateState::Ready(exe),
+                    Ok(done) => UpdateState::Ready(done.exe),
                     Err(e) => UpdateState::Error(format!("{e:#}")),
                 }
             };

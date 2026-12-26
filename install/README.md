@@ -22,6 +22,40 @@ Ubuntu 20.04+, Debian 11+, RHEL/Rocky 9+ and current Fedora. RHEL 8 (glibc
 2.28) and musl distributions such as Alpine are not supported.
 `scripts/release-build.sh` enforces that baseline on every release build.
 
+### Packages (.deb, .rpm, Arch)
+
+Each release also carries a package built from the same binary. Download it
+from the [Releases](https://github.com/ghostpsalm/Firebreak/releases/latest)
+page and install it with the distribution's own tool:
+
+```sh
+# Debian/Ubuntu
+sudo apt install ./firebreak_<version>_amd64.deb
+# Fedora/RHEL
+sudo dnf install ./firebreak-<version>-1.x86_64.rpm
+# Arch
+sudo pacman -U firebreak-<version>-1-x86_64.pkg.tar.zst
+```
+
+The package installs `/usr/bin/firebreak` and owns its desktop entry,
+launcher, polkit policy and icons, so removing the package removes all of
+them; `/var/lib/firebreak` is kept. `pkexec`/`polkit` is recommended — the
+desktop entry elevates through it. On Arch, install `polkit` yourself if it
+is not already there.
+
+A packaged install does not update itself: apt, dnf or pacman owns the
+binary, and replacing it in place would leave the package database wrong.
+`--check-update` and the Updates dialog still report a newer release and
+print the command to install its package; `--update` refuses. There is no
+apt or dnf repository, so a new version is a new download from the Releases
+page. A copy installed by `install.sh` updates itself as before.
+
+`install.sh` and a package are alternatives. If `install.sh` was used
+before, run `sudo firebreak --uninstall-desktop` (and remove
+`/usr/local/bin/firebreak`) first: pacman refuses to install over the files
+that left behind. With a package installed, `--install-desktop` and
+`--uninstall-desktop` leave the package's files alone.
+
 ## Windows
 
 ```powershell

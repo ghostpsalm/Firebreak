@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Firebreak
+Comment=Observe first. Enforce with confidence. Firewall rule-usage auditor
+Exec=/usr/libexec/firebreak-launch
+Icon=firebreak
+Terminal=false
+Categories=System;Security;Monitor;
+Keywords=firewall;firewalld;ufw;nftables;audit;
+StartupNotify=true
