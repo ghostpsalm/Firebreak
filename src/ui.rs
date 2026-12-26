@@ -340,7 +340,8 @@ pub(crate) fn actions_catalog() -> &'static [QuickAction] {
 impl App {
     /// Rows the action would still change (already-staged rows drop out).
     pub(crate) fn action_pending(&self, a: &QuickAction) -> Vec<usize> {
-        if a.needs_evidence && !self.ctx_info.auditing_active {
+        // another machine's rules: nothing here may be staged against them
+        if self.read_only() || (a.needs_evidence && !self.ctx_info.auditing_active) {
             return Vec::new();
         }
         (0..self.rows.len())
@@ -873,14 +874,36 @@ impl App {
         });
     }
 
+    /// Whether a row's intended state may be edited right now.
+    fn can_stage(&self, ri: usize) -> bool {
+        !self.read_only() && self.apply.is_none() && self.rows[ri].rule.is_editable()
+    }
+
+    /// The row checkbox: stage the rule on or off.
+    pub(crate) fn toggle_target_enabled(&mut self, ri: usize) {
+        if !self.can_stage(ri) {
+            return;
+        }
+        self.rows[ri].target_enabled = !self.rows[ri].target_enabled;
+    }
+
+    /// A scope chip: stage one scope in or out of the rule.
+    pub(crate) fn toggle_target_scope(&mut self, ri: usize, scope: &str) {
+        if !self.can_stage(ri) || self.phase != Phase::Ready {
+            return;
+        }
+        self.rows[ri].target_scopes.toggle(scope);
+    }
+
     /// Whether this window may change anything.
     ///
     /// False for a reviewed bundle: those rules belong to another machine,
     /// and their names are that machine's. Applying them here would edit
     /// *this* host's firewall through names that merely look familiar —
     /// Windows rule names are InstanceIDs, so a collision is not far-fetched.
-    /// Enabling, stopping and reviewed marks are out for the same reason:
-    /// none of them has anything here to act on.
+    /// Staging, enabling, stopping and reviewed marks are out for the same
+    /// reason: none of them has anything here to act on, and a staged change
+    /// leads to a confirm dialog that reads as if it would edit the source.
     pub(crate) fn read_only(&self) -> bool {
         self.review_source.is_some()
     }
@@ -1137,6 +1160,9 @@ impl App {
     }
 
     fn start_enable(&mut self, egui_ctx: &egui::Context) {
+        if self.read_only() {
+            return;
+        }
         let Some(db_path) = self.db_path.clone() else {
             self.report("Preview mode — enable is disabled.", false);
             return;
@@ -1239,6 +1265,11 @@ impl App {
     /// All pending changes as a concrete apply plan.
     fn planned_changes(&self) -> Vec<PlannedChange> {
         let mut out = Vec::new();
+        // Nothing staged in a review window may become a plan: no footer, no
+        // confirm dialog, nothing for `start_apply` to carry out.
+        if self.read_only() {
+            return out;
+        }
         for r in &self.rows {
             // A WFP filter is not a rule anyone can change; it appears in the
             // table only to explain traffic. It must never reach a plan.
@@ -1569,6 +1600,9 @@ mod paint;
 #[cfg(test)]
 mod fit_tests;
 
+#[cfg(test)]
+mod review_tests;
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
@@ -1746,6 +1780,8 @@ pub fn run_review(result: crate::pipeline::AnalysisResult, source: String) -> an
         t::apply_style(&cc.egui_ctx);
         let mut app = App::new_ready(result.rows, result.ctx, result.unmatched, result.listeners);
         app.review_source = Some(source);
+        // FIREBREAK_PREVIEW_STATE=modal|profiles would otherwise open it
+        app.confirm_open = false;
         Ok(Box::new(app))
     }))
 }
