@@ -24,8 +24,8 @@
 //! The launcher forwards the display environment, which pkexec otherwise
 //! strips, or the window has no compositor to open on. That does mean a root
 //! process connecting to the user's display — the standing trade-off for any
-//! GUI that needs privilege, and the same one Windows makes with a
-//! `requireAdministrator` manifest.
+//! GUI that needs privilege, and the same one Windows makes by running its
+//! window elevated.
 
 #[cfg(target_os = "linux")]
 use anyhow::{Context, Result};

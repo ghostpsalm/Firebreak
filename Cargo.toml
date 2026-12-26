@@ -47,6 +47,9 @@ features = [
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
     "Win32_System_Console",
+    # #42: the named pipes that relay an elevated run's output back.
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

@@ -246,8 +246,9 @@ SHA-256 rather than implying a check that did not happen.
 Neither script is a packaging afterthought: they exist because Firebreak
 needs privilege, so "download and double-click" cannot work. Linux gets a
 desktop entry (`--install-desktop`, elevating through pkexec at launch);
-Windows gets a Start Menu shortcut whose target carries the
-`requireAdministrator` manifest. The winget manifests are **not** submitted
+Windows gets a Start Menu shortcut with the "Run as administrator" flag
+set (`install.ps1` sets the `.lnk`'s RunAs bit), so it starts elevated with
+no relay hop. The winget manifests are **not** submitted
 by any script — publishing there is a PR against `microsoft/winget-pkgs` and
 an owner's decision; run `install/winget/refresh.sh` first so the hash
 matches the published asset.
@@ -304,9 +305,15 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
 
 ## Risk profile
 
-- **Requires admin (`requireAdministrator` manifest) by design**, not
-  oversight — `docs/least-privilege.md` is the standing survey of why:
-  every read in the evidence loop (Security log, audit policy, WFP filter
+- **Requires admin by design**, not oversight. The manifest is `asInvoker`
+  only so that `--version` and `--help` answer without UAC (#42); every
+  other path, the GUI included, is handed by `run()` to an elevated copy
+  (ShellExecute `runas`) whose stdout, stderr and exit code are relayed
+  back over named pipes (`elevation::run_elevated_relay`). The unelevated
+  process never reads or writes evidence itself: it relays or refuses, and
+  a declined prompt exits 1 with a message. Keep that gate at the top of
+  `run()`. `docs/least-privilege.md` is the standing survey of why every
+  read in the evidence loop (Security log, audit policy, WFP filter
   enum, the ACL-protected local DB) is admin-bound. Don't "fix" this
   without reading that doc first; it's a considered verdict, not drift.
   Linux needs root for the same reason: ufw's rule files, the iptables

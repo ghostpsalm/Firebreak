@@ -88,9 +88,9 @@ any binary. Signing and publishing are separate, manual steps.
 
 ## Run
 
-Double-click the exe — an embedded `requireAdministrator` manifest brings up
-the UAC prompt (Firebreak needs admin for audit policy, the Security log, and
-WFP access). The app boots straight to the rule table; everything else happens
+Double-click the exe, or use the Start Menu shortcut, and the UAC prompt comes
+up (Firebreak needs admin for audit policy, the Security log, and WFP access).
+Only `firebreak --version` and `--help` run without it. The app boots straight to the rule table; everything else happens
 on background workers:
 
 1. **First run (auditing off):** the header shows an **Enable connection
@@ -114,7 +114,9 @@ on background workers:
 The same executable is a scriptable CLI on both platforms. It behaves like any
 console program: the shell waits for it, `>` and pipes capture its output, and
 its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (root
-on Linux).
+on Linux). On Windows an unelevated shell works too: the command asks for
+elevation (UAC) and relays the elevated run's output and exit code back.
+`firebreak --version` (or `-V`) needs no privileges on either platform.
 
 ```
 firebreak status [--json]                  collecting? where is the data? since when (Windows)?
@@ -137,8 +139,8 @@ firebreak review <bundle>                  print a bundle's report
   that is not collecting.
 - Progress goes to stderr, so stdout carries only the answer.
 
-Other flags: `--dump-filters` (diagnostics), `--ui-preview` (mock-data UI),
-`--db <path>`.
+Other flags: `--version` / `-V` (prints `firebreak <version> (<os>)`),
+`--dump-filters` (diagnostics), `--ui-preview` (mock-data UI), `--db <path>`.
 
 ## Audit another PC (offline)
 

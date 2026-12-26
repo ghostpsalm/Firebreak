@@ -5,8 +5,10 @@
 # Installs the latest release to %ProgramFiles%\Firebreak and adds a Start
 # Menu shortcut. Firebreak requires administrator rights by design -- every
 # read in its evidence loop (Security log, audit policy, WFP filter table) is
-# admin-bound -- so the shortcut inherits the executable's own manifest and
-# prompts via UAC when launched.
+# admin-bound -- so the shortcut is marked "Run as administrator" and
+# prompts via UAC when launched. (The executable itself is asInvoker, so
+# that `firebreak --version` and `--help` answer without a prompt; any other
+# run from an unelevated shell asks for elevation and relays its output.)
 #
 # The release signature is verified when minisign is available. When it is
 # not, the download is compared against the SHA-256 digest GitHub publishes
@@ -120,6 +122,12 @@ try {
         $lnk.WorkingDirectory = $Prefix
         $lnk.Description = 'Firewall rule-usage auditor - observe first, enforce with confidence'
         $lnk.Save()
+        # The RunAs flag (LinkFlags 0x00002000: byte 0x15, bit 0x20) starts
+        # the app elevated straight from the shortcut, rather than unelevated
+        # and then asking.
+        $bytes = [System.IO.File]::ReadAllBytes($shortcut)
+        $bytes[0x15] = $bytes[0x15] -bor 0x20
+        [System.IO.File]::WriteAllBytes($shortcut, $bytes)
         Write-Host "Added a Start Menu shortcut."
     }
 
