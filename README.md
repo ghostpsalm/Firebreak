@@ -30,9 +30,11 @@ administrator rights.
   the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
   filters in under half a second.
 - **Not yet verified:** a full collection run on Server, the window on Server
-  Core, and the window on a VM without a GPU. The window needs an OpenGL
-  context. Without one, use the command line (`firebreak report`,
-  `firebreak rules`), which needs no display.
+  Core, and the window on a VM without a GPU. The window renders through
+  Direct3D 12, falling back to WARP (Windows' built-in software renderer)
+  when there is no GPU, and then to OpenGL 2.0. If none of them starts,
+  Firebreak says so instead of exiting silently. The command line
+  (`firebreak report`, `firebreak rules`) needs no display.
 - **Before enabling auditing on a busy server** (a domain controller, a
   management or cluster-orchestration host), weigh the Security log. Connection
   auditing records every allowed and blocked connection. Firebreak raises the
@@ -88,9 +90,9 @@ any binary. Signing and publishing are separate, manual steps.
 
 ## Run
 
-Double-click the exe — an embedded `requireAdministrator` manifest brings up
-the UAC prompt (Firebreak needs admin for audit policy, the Security log, and
-WFP access). The app boots straight to the rule table; everything else happens
+Double-click the exe, or use the Start Menu shortcut, and the UAC prompt comes
+up (Firebreak needs admin for audit policy, the Security log, and WFP access).
+Only `firebreak --version` and `--help` run without it. The app boots straight to the rule table; everything else happens
 on background workers:
 
 1. **First run (auditing off):** the header shows an **Enable connection
@@ -114,7 +116,9 @@ on background workers:
 The same executable is a scriptable CLI on both platforms. It behaves like any
 console program: the shell waits for it, `>` and pipes capture its output, and
 its exit code reaches `$LASTEXITCODE` / `$?`. Run it from an elevated shell (root
-on Linux).
+on Linux). On Windows an unelevated shell works too: the command asks for
+elevation (UAC) and relays the elevated run's output and exit code back.
+`firebreak --version` (or `-V`) needs no privileges on either platform.
 
 ```
 firebreak status [--json]                  collecting? where is the data? since when (Windows)?
@@ -137,8 +141,8 @@ firebreak review <bundle>                  print a bundle's report
   that is not collecting.
 - Progress goes to stderr, so stdout carries only the answer.
 
-Other flags: `--dump-filters` (diagnostics), `--ui-preview` (mock-data UI),
-`--db <path>`.
+Other flags: `--version` / `-V` (prints `firebreak <version> (<os>)`),
+`--dump-filters` (diagnostics), `--ui-preview` (mock-data UI), `--db <path>`.
 
 ## Audit another PC (offline)
 
