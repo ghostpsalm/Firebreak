@@ -16,6 +16,10 @@
 //! are InstanceIDs and could genuinely collide. So a reviewing window can
 //! sort, filter, inspect and export — and cannot apply, enable, stop, or
 //! mark anything reviewed.
+//!
+//! `review` opens either format: [`detect`] reads the manifest and says which
+//! one a file is, so a Windows bundle reaches its own reader instead of
+//! failing this one's.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -207,6 +211,67 @@ pub fn read(zip_path: &Path) -> Result<ReviewBundle> {
         vocabulary,
         unmeasurable,
     })
+}
+
+/// Which of the two bundle formats a file is. `review` opens both, but they
+/// carry different evidence and need different readers: totals render
+/// anywhere, a Windows bundle's Security log replays only through the
+/// Windows event API.
+pub enum BundleKind {
+    /// A Linux totals bundle, for [`read`].
+    Totals,
+    /// A Windows bundle (`collect.rs`), for `pipeline::import_bundle`.
+    Windows(crate::collect::Manifest),
+}
+
+/// Tell the formats apart from the manifest, before either reader commits
+/// to a shape. A totals manifest names its `backend`; a Windows one names
+/// its `collector`, and its zip carries `events.evtx`. Anything else is not
+/// a Firebreak audit bundle, which is a better answer than a serde error
+/// about whichever format was guessed.
+pub fn detect(zip_path: &Path) -> Result<BundleKind> {
+    let file =
+        std::fs::File::open(zip_path).with_context(|| format!("opening {}", zip_path.display()))?;
+    let mut z = zip::ZipArchive::new(file).context("reading the bundle zip")?;
+    let raw = crate::collect::read_entry(&mut z, "manifest.json")?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&raw).context("parsing manifest.json")?;
+    if manifest.get("backend").is_some() {
+        return Ok(BundleKind::Totals);
+    }
+    if manifest.get("collector").is_some() || z.by_name("events.evtx").is_ok() {
+        let m: crate::collect::Manifest =
+            serde_json::from_value(manifest).context("parsing manifest.json")?;
+        if m.schema > crate::collect::SCHEMA {
+            bail!(
+                "this bundle is schema {} and this build understands {}. Update Firebreak to open it.",
+                m.schema,
+                crate::collect::SCHEMA
+            );
+        }
+        return Ok(BundleKind::Windows(m));
+    }
+    bail!("{} is not a Firebreak audit bundle", zip_path.display())
+}
+
+/// Why a Windows bundle cannot be opened here, as one line. Its evidence is
+/// a Security log, and replaying that needs the Windows event API — so the
+/// honest answer names the platform that can, rather than a parse error.
+#[cfg(any(not(windows), test))]
+pub fn windows_bundle_refusal(zip_path: &Path, m: &crate::collect::Manifest) -> String {
+    // The hostname came from another machine's file; a newline in it must
+    // not turn a one-line refusal into several.
+    let one_line = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let path = one_line(&zip_path.display().to_string());
+    format!(
+        "{path} is a Windows audit bundle from {}: replaying its Security log needs the \
+         Windows event API, so open it with Firebreak on Windows (firebreak review {path})",
+        one_line(&m.hostname)
+    )
 }
 
 /// Turn a bundle into what the window renders.
@@ -537,6 +602,210 @@ mod tests {
         b.manifest.schema = REVIEW_SCHEMA + 1;
         // read() is what enforces this; assert the rule it applies
         assert!(b.manifest.schema > REVIEW_SCHEMA);
+    }
+
+    /// Write a zip of `(name, bytes)` entries into a fresh test directory.
+    fn zip_of(tag: &str, entries: &[(&str, &[u8])]) -> std::path::PathBuf {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fb-detect-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bundle.zip");
+        let f = std::fs::File::create(&path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opt = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            z.start_file(*name, opt).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap();
+        path
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn windows_manifest(collector: &str) -> String {
+        serde_json::to_string(&crate::collect::Manifest {
+            schema: crate::collect::SCHEMA,
+            hostname: "WIN-PC".into(),
+            os: "Microsoft Windows [Version 10.0.26100]".into(),
+            collected_at: "2026-12-24T00:00:00Z".into(),
+            firebreak_version: "0.7.90".into(),
+            collector: collector.into(),
+        })
+        .unwrap()
+    }
+
+    /// The bundle `firebreak collect` writes on Windows (#46). `review` used
+    /// to hand it to the totals reader, which failed on `backend`.
+    #[test]
+    fn detect_routes_an_exe_bundle_to_the_windows_reader() {
+        let m = windows_manifest("exe");
+        let path = zip_of(
+            "exe",
+            &[
+                ("manifest.json", m.as_bytes()),
+                ("context.json", br#"{"iface_profiles":{}}"#),
+                ("rules.json", b"[]"),
+                ("events.evtx", b"ElfFile\0fake"),
+            ],
+        );
+        match detect(&path).expect("a Windows bundle is recognised") {
+            BundleKind::Windows(m) => {
+                assert_eq!(m.hostname, "WIN-PC");
+                assert_eq!(m.collector, "exe");
+            }
+            BundleKind::Totals => panic!("a Windows bundle must not go to the totals reader"),
+        }
+        assert!(
+            read(&path).is_err(),
+            "the totals reader still cannot parse it, which is why routing matters"
+        );
+        cleanup(&path);
+    }
+
+    /// `collect.ps1` under Windows PowerShell 5.1 prefixes a byte-order mark.
+    #[test]
+    fn detect_reads_a_powershell_5_manifest_behind_a_byte_order_mark() {
+        let m = format!("\u{feff}{}", windows_manifest("ps1"));
+        let path = zip_of(
+            "bom",
+            &[
+                ("manifest.json", m.as_bytes()),
+                ("events.evtx", b"ElfFile\0fake"),
+            ],
+        );
+        assert!(matches!(
+            detect(&path).expect("a BOM must not be a parse error"),
+            BundleKind::Windows(m) if m.collector == "ps1"
+        ));
+        cleanup(&path);
+    }
+
+    /// No `collector` field, but the events log is there: still Windows, and
+    /// the manifest's own error says what is missing rather than `backend`.
+    #[test]
+    fn detect_takes_events_evtx_as_the_windows_format() {
+        let path = zip_of(
+            "evtx",
+            &[
+                ("manifest.json", br#"{"schema":1,"hostname":"x"}"#),
+                ("events.evtx", b"ElfFile\0fake"),
+            ],
+        );
+        let err = match detect(&path) {
+            Ok(_) => panic!("an incomplete Windows manifest must be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(!err.contains("backend"), "{err}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn detect_routes_a_totals_bundle_to_the_totals_reader() {
+        let b = bundle();
+        let m = serde_json::to_string(&b.manifest).unwrap();
+        let path = zip_of("totals", &[("manifest.json", m.as_bytes())]);
+        assert!(matches!(detect(&path).unwrap(), BundleKind::Totals));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn detect_refuses_a_zip_that_is_neither_format() {
+        let path = zip_of("neither", &[("manifest.json", br#"{"schema":1}"#)]);
+        let err = match detect(&path) {
+            Ok(_) => panic!("an unknown manifest must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("not a Firebreak audit bundle"), "{err}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn detect_refuses_a_newer_windows_schema() {
+        let m = windows_manifest("exe").replacen(
+            &format!("\"schema\":{}", crate::collect::SCHEMA),
+            "\"schema\":99",
+            1,
+        );
+        assert!(m.contains("\"schema\":99"));
+        let path = zip_of("future", &[("manifest.json", m.as_bytes())]);
+        let err = match detect(&path) {
+            Ok(_) => panic!("a newer schema must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Update Firebreak"), "{err}");
+        cleanup(&path);
+    }
+
+    /// A PS 5.1 `collect.ps1` bundle (#46): once `review` has recognised it,
+    /// the Windows reader it is handed to must open it with its interface
+    /// profiles intact — every entry sits behind a byte-order mark, and a
+    /// context.json lost to the soft fallback would attribute nothing.
+    #[test]
+    fn a_powershell_5_bundle_routed_to_the_windows_reader_keeps_its_profiles() {
+        let bom = |json: &str| format!("\u{feff}{json}");
+        let manifest = bom(&windows_manifest("ps1"));
+        let context = bom(r#"{"iface_profiles":{"7":"Domain"}}"#);
+        let rules = bom(&format!(
+            "[{}]",
+            serde_json::to_string(&rule("r1", "Any")).unwrap()
+        ));
+        let path = zip_of(
+            "bom-read",
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                ("context.json", context.as_bytes()),
+                ("rules.json", rules.as_bytes()),
+                ("events.evtx", b"ElfFile\0fake"),
+            ],
+        );
+        assert!(matches!(detect(&path), Ok(BundleKind::Windows(_))));
+        let read = crate::collect::read_bundle(&path);
+        cleanup(&path);
+        let b = read.expect("a BOM-prefixed bundle must open");
+        let _ = std::fs::remove_file(&b.events_path);
+        assert_eq!(b.manifest.collector, "ps1");
+        assert_eq!(
+            b.profiles.get(&7),
+            Some(&crate::scope::Profile::Domain),
+            "context.json must not be lost to the soft fallback"
+        );
+    }
+
+    /// `review --no-ui` over a Windows bundle opens with the read-only
+    /// header, so the report is never read as this host's own.
+    #[test]
+    fn a_windows_review_report_opens_read_only() {
+        let text = crate::windows_review_text(&to_result(bundle()), "WIN-PC (Windows) collected x");
+        assert!(
+            text.starts_with(
+                "Reviewing: WIN-PC (Windows) collected x\n\
+                 Read-only — this describes another machine's firewall.\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Off Windows the answer is a refusal, and it has to be one line that
+    /// says which platform can open the bundle — even when the collecting
+    /// host's name carries a newline.
+    #[test]
+    fn the_windows_bundle_refusal_is_one_line_and_names_windows() {
+        let m = crate::collect::Manifest {
+            schema: 1,
+            hostname: "WIN\nPC".into(),
+            os: "Windows".into(),
+            collected_at: "2026-12-24T00:00:00Z".into(),
+            firebreak_version: "0.7.90".into(),
+            collector: "exe".into(),
+        };
+        let msg = windows_bundle_refusal(Path::new("b.zip"), &m);
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.contains("WIN PC"), "{msg}");
+        assert!(msg.contains("on Windows"), "{msg}");
+        assert!(msg.contains("firebreak review b.zip"), "{msg}");
     }
 
     #[test]

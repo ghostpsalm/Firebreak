@@ -69,6 +69,8 @@ struct Args {
     report_cmd: bool,
 }
 
+/// Windows parses through `launch`, which also reads the relay argument.
+#[cfg(not(windows))]
 fn parse_args() -> Args {
     parse_args_from(std::env::args().skip(1))
 }
@@ -171,13 +173,21 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                     std::process::exit(2);
                 }
             },
+            // Answered here, before any privilege check or store access, so
+            // it needs neither on either platform (#42).
+            "--version" | "-V" => {
+                outln!("{}", version_line());
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 outln!(
                     "Firebreak — Observe first. Enforce with confidence.\n\
                      Firewall rule-usage auditor for Windows and Linux.\n\n\
                      USAGE:\n\
                      \x20 firebreak                 open the window\n\
-                     \x20 firebreak <COMMAND> [OPTIONS]\n\n\
+                     \x20 firebreak <COMMAND> [OPTIONS]\n\
+                     \x20 firebreak --version, -V   print the version and exit. Needs no\n\
+                     \x20                           privileges on either platform.\n\n\
                      COMMANDS (both platforms; each also has its older flag spelling):\n\
                      \x20 status [--json]           is this host collecting, since when, and\n\
                      \x20                           where the data lives. Reads only.\n\
@@ -215,11 +225,14 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      Run without arguments for the app: it boots to the rule table, offers an\n\
                      'Enable connection auditing' button on first run, and on later runs\n\
                      ingests new 5156/5157 events and correlates them to firewall rules.\n\
-                     All options require elevation except --ui-preview and --help.\n\n\
+                     Everything except --help and --version runs elevated. Started from an\n\
+                     unelevated shell, it asks for elevation (UAC) and relays the elevated\n\
+                     run's output and exit code back to that shell.\n\n\
                      COLLECTION:\n\
                      \x20 --collect [path]  export an offline audit bundle (rules + network\n\
                      \x20                   profiles + filtered Security events) as a .zip for\n\
-                     \x20                   review on another machine. Default: the Desktop.\n\
+                     \x20                   review on another Windows machine. Default: the\n\
+                     \x20                   Desktop.\n\
                      \x20 --enable-only     enable connection auditing, snapshot the rule set,\n\
                      \x20                   and exit without opening the UI. Records the prior\n\
                      \x20                   audit state first so --restore-audit can undo it.\n\
@@ -244,12 +257,15 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20 --export-support  write a diagnostic bundle to the Desktop: audit\n\
                      \x20                   state, rules, filters, and an event attribution\n\
                      \x20                   probe. Review/redact before sharing.\n\
-                     \x20 --ui-preview      open the UI with mock data (no elevation needed).\n\n\
+                     \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
                      REVIEW (both platforms):\n\
                      \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
                      \x20                   it describes another machine, so nothing in that\n\
                      \x20                   window can change this host's firewall. Needs no\n\
-                     \x20                   privileges. Add --no-ui for a text report instead.\n\n\
+                     \x20                   privileges on Linux. Add --no-ui for a text report.\n\
+                     \x20                   A Linux bundle opens on either platform; a Windows\n\
+                     \x20                   bundle carries a Security log, which only Windows\n\
+                     \x20                   can replay, so it opens only on Windows.\n\n\
                      DESKTOP (Linux):\n\
                      \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
                      \x20                   from the application menu. It asks for authorisation\n\
@@ -364,15 +380,124 @@ fn check_combination(args: &Args) -> Result<(), String> {
 /// would write them unfolded, past the console sink (#47). Same text, same
 /// exit code.
 fn main() {
+    progress_clock();
     if let Err(e) = run() {
         console::err(&format!("Error: {e:?}\n"));
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
-    let args = parse_args();
+/// What `--version` prints: `firebreak <version> (<os>)`.
+fn version_line() -> String {
+    format!(
+        "firebreak {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    )
+}
 
+impl Args {
+    /// Whether this run ends in a window rather than printed output. Mirrors
+    /// the order `run` and `run_windows` take, where a plain run (and
+    /// anything no earlier branch claims) boots to the window.
+    #[cfg(any(windows, test))]
+    fn opens_window(&self) -> bool {
+        if self.ui_preview {
+            return true;
+        }
+        if self.review.is_some() {
+            return !self.no_ui;
+        }
+        ![
+            self.check_update || self.update,
+            self.telemetry.is_some(),
+            self.status,
+            self.rules,
+            self.dump_filters,
+            self.export_support,
+            self.collect.is_some(),
+            self.restore_audit,
+            self.reset,
+            self.enable_only,
+            self.no_ui,
+        ]
+        .contains(&true)
+    }
+}
+
+/// What `run` does with this process on Windows, decided before anything
+/// else happens. Kept apart from `run` so the decision is tested from
+/// either host.
+#[cfg(any(windows, test))]
+enum Launch<'a> {
+    /// Elevated already: go ahead.
+    Run(Args),
+    /// Unelevated: hand the run to an elevated copy and relay it.
+    Relay { opens_window: bool },
+    /// The elevated copy: attach to the caller's pipes, then parse `rest`.
+    /// Parsed only after attaching, so even a usage error reaches the caller.
+    Attach {
+        name: &'a str,
+        rest: &'a [std::ffi::OsString],
+    },
+    /// A relay argument in a process that is not elevated. It never
+    /// relaunches again: it refuses.
+    Refuse,
+}
+
+#[cfg(any(windows, test))]
+fn launch(argv: &[std::ffi::OsString], elevated: bool) -> Launch<'_> {
+    match elevation::split_relay_arg(argv) {
+        Some(_) if !elevated => Launch::Refuse,
+        Some((name, rest)) => Launch::Attach { name, rest },
+        None => {
+            // `--help`, `--version` and usage errors exit in here, unelevated.
+            let args = parse_args_from(lossy(argv));
+            if elevated {
+                Launch::Run(args)
+            } else {
+                Launch::Relay {
+                    opens_window: args.opens_window(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn lossy(argv: &[std::ffi::OsString]) -> impl Iterator<Item = String> + '_ {
+    argv.iter().map(|a| a.to_string_lossy().into_owned())
+}
+
+fn run() -> Result<()> {
+    // `--help`, `--version` and usage errors are answered inside parsing and
+    // exit there, unelevated. On Windows the binary is manifested asInvoker
+    // for exactly that, so this gate is what keeps every other path elevated:
+    // an unelevated process hands the run to an elevated copy and relays it,
+    // and never reads or writes evidence itself (#42). It must stay ahead of
+    // everything below it.
+    #[cfg(windows)]
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let args = match launch(&argv, elevation::is_elevated()) {
+        Launch::Run(args) => args,
+        Launch::Relay { opens_window } => {
+            std::process::exit(elevation::run_elevated_relay(opens_window)?)
+        }
+        Launch::Attach { name, rest } => {
+            elevation::attach_relay(name)?;
+            parse_args_from(lossy(rest))
+        }
+        Launch::Refuse => bail!("{}", elevation::DECLINED),
+    };
+    #[cfg(not(windows))]
+    let args = parse_args();
+    run_with(args)
+}
+
+/// Everything after the launch gate, given the parsed arguments. Apart
+/// from `run` so tests can drive it without the Windows elevation relay.
+fn run_with(args: Args) -> Result<()> {
     if args.ui_preview {
         return preview::run();
     }
@@ -387,19 +512,44 @@ fn run() -> Result<()> {
     // before every platform branch for exactly that reason.
     if let Some(path) = &args.review {
         mark(&args.db_path, telemetry::Feature::Review);
-        let bundle = review::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let source = format!(
-            "{} ({}) collected {}",
-            bundle.manifest.hostname, bundle.manifest.os, bundle.manifest.collected_at
-        );
-        let result = review::to_result(bundle);
-        // A bundle is often reviewed on a box with no display — a server
-        // over SSH. Print it there rather than failing at the window.
-        if args.no_ui {
-            review::print_report(&result, &source);
-            return Ok(());
+        // Two formats, two readers (#46): the totals format renders anywhere,
+        // a Windows bundle's Security log replays only through EvtQuery.
+        match review::detect(path).with_context(|| format!("reading {}", path.display()))? {
+            review::BundleKind::Totals => {
+                let bundle =
+                    review::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let source = format!(
+                    "{} ({}) collected {}",
+                    bundle.manifest.hostname, bundle.manifest.os, bundle.manifest.collected_at
+                );
+                let result = review::to_result(bundle);
+                // A bundle is often reviewed on a box with no display — a
+                // server over SSH. Print it there rather than failing at the
+                // window.
+                if args.no_ui {
+                    review::print_report(&result, &source);
+                    return Ok(());
+                }
+                return ui::run_review(result, source);
+            }
+            review::BundleKind::Windows(m) => {
+                // One line, no context: the whole answer is which platform
+                // can open it.
+                #[cfg(not(windows))]
+                bail!("{}", review::windows_bundle_refusal(path, &m));
+                #[cfg(windows)]
+                {
+                    let source = windows_review_source(&m);
+                    let result = import_for_review(path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    if args.no_ui {
+                        out!("{}", windows_review_text(&result, &source));
+                        return Ok(());
+                    }
+                    return ui::run_review(result, source);
+                }
+            }
         }
-        return ui::run_review(result, source);
     }
 
     // Updating is independent of the firewall backend, and on a headless
@@ -718,12 +868,9 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
 fn run_windows(args: Args) -> Result<()> {
     model::set_vocabulary(model::ScopeVocabulary::windows_profiles());
 
+    // run() hands an unelevated Windows run to an elevated copy before it
+    // gets here; this is the second guard behind it, and refuses.
     if !elevation::is_elevated() {
-        // the embedded manifest normally forces a UAC prompt at launch;
-        // this is the fallback when the process was started some other way
-        if elevation::relaunch_elevated() {
-            return Ok(());
-        }
         bail!(
             "firebreak must run elevated (audit policy, Security log and WFP access all \
              require it). The elevation prompt was declined or unavailable."
@@ -759,7 +906,11 @@ fn run_windows(args: Args) -> Result<()> {
         let out = path.unwrap_or_else(collect::default_bundle_path);
         collect::collect(&out, &|s: &str| outln!("{s}"))?;
         outln!("Bundle written to:\n  {}", out.display());
-        outln!("Open it on your analysis machine: Settings -> Import Firebreak export...");
+        outln!(
+            "Open it with Firebreak on Windows:  firebreak --review {} \
+             (or Settings -> Import Firebreak export...)",
+            out.display()
+        );
         return Ok(());
     }
     if args.restore_audit {
@@ -802,8 +953,21 @@ fn run_windows(args: Args) -> Result<()> {
 }
 
 /// Progress for a CLI run, kept off stdout so stdout carries only the answer.
+/// Each line carries the time since start, so one run is its own phase
+/// profile (#43).
 fn progress(s: &str) {
-    errln!("{s}");
+    errln!("{}", progress_line(progress_clock().elapsed(), s));
+}
+
+/// When the process started, as far as progress timing is concerned.
+fn progress_clock() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// `[  3.2s] Loading…` — ASCII, fixed width so the phases line up.
+fn progress_line(elapsed: std::time::Duration, s: &str) -> String {
+    format!("[{:>5.1}s] {s}", elapsed.as_secs_f64())
 }
 
 /// JSON goes out as UTF-8 and unfolded: it is for a parser, not a reader.
@@ -1131,6 +1295,45 @@ fn linux_report_text(
     out
 }
 
+/// Replay a Windows bundle's Security log into a throwaway store.
+///
+/// The store gets a fresh directory of its own: `Store::open` refuses a
+/// parent not owned by Administrators/SYSTEM, which a bare `%TEMP%` usually
+/// is not, and a directory created here is admin-only from the start.
+#[cfg(windows)]
+fn import_for_review(path: &std::path::Path) -> Result<pipeline::AnalysisResult> {
+    model::set_vocabulary(model::ScopeVocabulary::windows_profiles());
+    let dir = syspath::scratch_path("review", "d");
+    let result = pipeline::import_bundle(&dir.join("review.db"), path, true, &progress);
+    // The rows are built; nothing reads the store again.
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// The source-host band for a Windows bundle, from its own manifest.
+#[cfg(any(windows, test))]
+fn windows_review_source(m: &collect::Manifest) -> String {
+    format!("{} ({}) collected {}", m.hostname, m.os, m.collected_at)
+}
+
+/// `review --no-ui` for a Windows bundle: the same header the totals report
+/// opens with, so a review is never mistaken for this host's own report,
+/// then the Windows report over the replayed events.
+#[cfg(any(windows, test))]
+fn windows_review_text(result: &pipeline::AnalysisResult, source: &str) -> String {
+    let mut out = format!(
+        "Reviewing: {source}\nRead-only — this describes another machine's firewall.\n\n\
+         Ingested {} events ({} unattributed).\n",
+        result.ctx.events_processed, result.ctx.unmatched_events
+    );
+    if !result.ctx.note.is_empty() {
+        out.push_str(&format!("Note: {}\n", result.ctx.note));
+    }
+    out.push('\n');
+    out.push_str(&wfp_report_text(result));
+    out
+}
+
 /// The Windows text report, rendered to a string so the whole report is
 /// assertable from any host — the Windows `--no-ui` path cannot be executed
 /// on the machine this is built on.
@@ -1282,7 +1485,24 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{audit_off_notice, parse_args_from, printable_or_blank};
+    use super::{
+        audit_off_notice, launch, parse_args_from, printable_or_blank, progress_line, version_line,
+        Launch,
+    };
+
+    /// The stderr profile the owner reads before/after timings from.
+    #[test]
+    fn progress_lines_carry_elapsed_time() {
+        use std::time::Duration;
+        assert_eq!(
+            progress_line(Duration::from_millis(3240), "Loading"),
+            "[  3.2s] Loading"
+        );
+        assert_eq!(
+            progress_line(Duration::from_secs(61), "Building report"),
+            "[ 61.0s] Building report"
+        );
+    }
 
     #[test]
     fn dump_blanks_binary_provider_data_but_keeps_text() {
@@ -1823,6 +2043,82 @@ mod tests {
             );
         }
 
+        /// `review --no-ui` on a Windows bundle (#46): the read-only header
+        /// comes first, so the report can never be read as this host's own,
+        /// and the synthetic default row stays out of it like everywhere else.
+        #[test]
+        fn a_windows_review_says_whose_firewall_it_describes() {
+            let synthetic = crate::default_policy::row(
+                crate::default_policy::Verdict::Drop,
+                "Domain,Private,Public",
+                "Domain: DefaultInboundAction is Block",
+                "everything else".into(),
+            );
+            let mut res = result(vec![row(rule("ssh", None)), synthetic], None);
+            res.ctx.events_processed = 12;
+            res.ctx.unmatched_events = 3;
+            res.ctx.note = "Reviewing an export from WIN-PC".into();
+            let text = crate::windows_review_text(&res, "WIN-PC (Windows) collected 2026-12-24");
+
+            assert!(
+                text.starts_with(
+                    "Reviewing: WIN-PC (Windows) collected 2026-12-24\n\
+                     Read-only — this describes another machine's firewall.\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("Ingested 12 events (3 unattributed)."),
+                "{text}"
+            );
+            assert!(
+                text.contains("Note: Reviewing an export from WIN-PC"),
+                "{text}"
+            );
+            assert!(text.contains("  ssh [Inbound]"), "{text}");
+            assert!(!text.contains("(default) everything else"), "{text}");
+        }
+
+        /// The header `review --no-ui` prints over a Windows bundle names the
+        /// collecting host as its manifest records it (#46): detection hands the
+        /// parsed `collect::Manifest` on, and the band is built from that.
+        #[test]
+        fn a_detected_windows_bundle_heads_its_review_with_the_source_host() {
+            use std::io::Write;
+            let dir = std::env::temp_dir().join(format!("fb-review-band-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("b.zip");
+            {
+                let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+                let opt = zip::write::SimpleFileOptions::default();
+                z.start_file("manifest.json", opt).unwrap();
+                z.write_all(
+                    br#"{"schema":1,"hostname":"WIN-PC","os":"Windows 11","collected_at":"2026-12-24T00:00:00Z","firebreak_version":"0.7.90","collector":"exe"}"#,
+                )
+                .unwrap();
+                z.start_file("events.evtx", opt).unwrap();
+                z.write_all(b"ElfFile\0fake").unwrap();
+                z.finish().unwrap();
+            }
+            let kind = crate::review::detect(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            let m = match kind.expect("a Windows bundle is recognised") {
+                crate::review::BundleKind::Windows(m) => m,
+                crate::review::BundleKind::Totals => panic!("routed to the totals reader"),
+            };
+            let source = crate::windows_review_source(&m);
+            assert_eq!(source, "WIN-PC (Windows 11) collected 2026-12-24T00:00:00Z");
+            let text =
+                crate::windows_review_text(&result(vec![row(rule("ssh", None))], None), &source);
+            assert!(
+                text.starts_with(
+                    "Reviewing: WIN-PC (Windows 11) collected 2026-12-24T00:00:00Z\n\
+                     Read-only — this describes another machine's firewall.\n"
+                ),
+                "{text}"
+            );
+        }
+
         /// A host whose profiles could not be read is reported as unknown,
         /// never as a deny (CLAUDE.md, "The default-inbound row"). Claiming a
         /// block that is not there tells someone an exposed port is shut.
@@ -1843,6 +2139,42 @@ mod tests {
         }
     }
 
+    /// The CLI half of #46, through `run` itself: a bundle `collect` wrote on
+    /// Windows used to reach the totals reader and die on a serde error about
+    /// `backend`. Off Windows it now gets a one-line answer naming the
+    /// platform that can open it, with no context stacked under it.
+    #[cfg(not(windows))]
+    #[test]
+    fn reviewing_a_windows_bundle_here_names_windows_in_one_line() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fb-run-review-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("b.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("manifest.json", opt).unwrap();
+            z.write_all(
+                br#"{"schema":1,"hostname":"WIN-PC","os":"Windows","collected_at":"2026-12-24T00:00:00Z","firebreak_version":"0.7.90","collector":"exe"}"#,
+            )
+            .unwrap();
+            z.start_file("events.evtx", opt).unwrap();
+            z.write_all(b"ElfFile\0fake").unwrap();
+            z.finish().unwrap();
+        }
+        let mut args = parse(&["review", path.to_str().unwrap()]);
+        args.db_path = dir.join("unused.db");
+
+        let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
+        let msg = err.to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.chain().count(), 1, "no context under it: {err:?}");
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.contains("Windows audit bundle from WIN-PC"), "{msg}");
+        assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
+        assert!(!msg.contains("backend"), "{msg}");
+    }
+
     #[test]
     fn egui_extras_is_not_a_dependency() {
         // Nothing uses it; dead dependencies are deleted, not carried (#35).
@@ -1858,7 +2190,7 @@ mod tests {
         // up yet" while detection already supported it (#35). Read main's own
         // body, joined across line continuations, so a rewrap cannot fail it.
         let src = include_str!("main.rs");
-        let start = src.find("fn run() -> Result<()> {").unwrap();
+        let start = src.find("fn run_with(args: Args) -> Result<()> {").unwrap();
         let end = start + src[start..].find("\nfn run_update(").unwrap();
         let body = src[start..end]
             .replace("\\\n", " ")
@@ -2203,5 +2535,144 @@ mod tests {
                 assert!(m.instruction("1.2.3").contains(m.name()));
             }
         }
+    }
+
+    /// Runs `parse_args_from` over `FB_PARSE_ARGS` (one argument per line)
+    /// in a process of its own, for the arguments that answer and exit
+    /// during parsing. Inert unless a test below started it.
+    #[test]
+    #[ignore = "run as a child by the parse-and-exit tests"]
+    fn parse_and_exit_child() {
+        let Ok(argv) = std::env::var("FB_PARSE_ARGS") else {
+            return;
+        };
+        parse_args_from(argv.lines().map(String::from));
+        std::process::exit(99); // parsing returned instead of exiting
+    }
+
+    /// `(exit code, stdout, stderr)` of parsing `argv` in a child.
+    fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "tests::parse_and_exit_child",
+            ])
+            .env("FB_PARSE_ARGS", argv.join("\n"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("re-running this test binary as a child");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn the_version_line_names_the_version_and_the_os() {
+        assert_eq!(
+            version_line(),
+            format!(
+                "firebreak {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            )
+        );
+        assert!(version_line().starts_with("firebreak 0."));
+    }
+
+    /// #42: `--version` and `-V` print the version line to stdout and exit
+    /// 0 from inside parsing, ahead of the elevation gate and the store.
+    #[test]
+    fn version_prints_the_version_line_and_exits_0() {
+        for flag in ["--version", "-V"] {
+            let (code, stdout, stderr) = parse_in_child(&[flag]);
+            assert_eq!(code, Some(0), "{flag}: {stdout}{stderr}");
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.ends_with(&version_line()) && l.contains("firebreak ")),
+                "{flag}: stdout was {stdout:?}"
+            );
+            assert!(!stderr.contains("unknown argument"), "{flag}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn help_lists_version() {
+        let (code, stdout, _) = parse_in_child(&["--help"]);
+        assert_eq!(code, Some(0));
+        assert!(stdout.contains("--version, -V"), "{stdout}");
+        // C5: the elevation line must not claim something false on Linux.
+        assert!(stdout.contains("Everything except --help and --version runs elevated"));
+        assert!(!stdout.contains("except --ui-preview and --help"));
+    }
+
+    /// The elevated copy is shown normally only when it opens a window; a
+    /// CLI run's copy is hidden and its output comes back over the relay.
+    #[test]
+    fn only_the_window_paths_open_a_window() {
+        for argv in [
+            &[][..],
+            &["--ui-preview"],
+            &["--review", "b.zip"],
+            &["--db", "x.db"],
+            &["--no-telemetry"],
+        ] {
+            assert!(parse(argv).opens_window(), "{argv:?}");
+        }
+        for argv in [
+            &["status"][..],
+            &["rules"],
+            &["report"],
+            &["--no-ui"],
+            &["review", "b.zip"],
+            &["--review", "b.zip", "--no-ui"],
+            &["enable"],
+            &["restore"],
+            &["collect"],
+            &["--reset"],
+            &["--dump-filters"],
+            &["--export-support"],
+            &["--check-update"],
+            &["--update"],
+            &["--telemetry", "status"],
+        ] {
+            assert!(!parse(argv).opens_window(), "{argv:?}");
+        }
+    }
+
+    /// The Windows gate (#42, C4): an unelevated run is relayed, never run
+    /// here; an elevated one runs; the relay argument is honoured only by an
+    /// elevated process. `run` does exactly what this returns.
+    #[test]
+    fn only_an_elevated_process_runs_and_an_unelevated_one_relays() {
+        let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        for (argv, window) in [(os(&[]), true), (os(&["status", "--json"]), false)] {
+            match launch(&argv, false) {
+                Launch::Relay { opens_window } => assert_eq!(opens_window, window, "{argv:?}"),
+                _ => panic!("unelevated {argv:?} must be relayed"),
+            }
+            match launch(&argv, true) {
+                Launch::Run(args) => assert_eq!(args.status, !window),
+                _ => panic!("elevated {argv:?} must run"),
+            }
+        }
+        let relayed = os(&[
+            crate::elevation::RELAY_FLAG,
+            "firebreak-relay-7-00000000deadbeef",
+            "status",
+        ]);
+        match launch(&relayed, true) {
+            Launch::Attach { name, rest } => {
+                assert_eq!(name, "firebreak-relay-7-00000000deadbeef");
+                assert_eq!(rest, &os(&["status"])[..]);
+            }
+            _ => panic!("the elevated copy must attach"),
+        }
+        assert!(matches!(launch(&relayed, false), Launch::Refuse));
     }
 }

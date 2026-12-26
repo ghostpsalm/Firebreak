@@ -26,6 +26,12 @@ minisign-verify = "0.2.5"
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.14"
+# #39: eframe's wgpu renderer with DX12 can fall back to WARP, the software
+# adapter every Windows ships, so the GUI opens on GPU-less VMs and servers
+# where glow finds no OpenGL 2.0. This is the dependency only; the renderer
+# choice is made in code. Linux keeps glow alone.
+eframe = { version = "0.29", features = ["wgpu"] }
+wgpu = { version = "22", default-features = false, features = ["dx12"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
@@ -41,6 +47,9 @@ features = [
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
     "Win32_System_Console",
+    # #42: the named pipes that relay an elevated run's output back.
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

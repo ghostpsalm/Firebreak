@@ -4,7 +4,9 @@
 //! firewall usage on this machine: the target's rule inventory, its
 //! interface→profile map, and its filtered Security events. Produced by
 //! `firebreak --collect` (or the embedded PowerShell script for hosts that
-//! can't run the exe); consumed by "Import Firebreak export…" in Settings.
+//! can't run the exe); consumed by `firebreak --review` and "Import Firebreak
+//! export…" in Settings, on Windows only — replaying events.evtx needs the
+//! Windows event API.
 //!
 //! Layout (schema 1):
 //!   manifest.json  — schema, hostname, os, collected_at, app version
@@ -277,6 +279,13 @@ pub(crate) fn read_entry_opt(
         .with_context(|| format!("reading {name}"))?;
     if s.len() as u64 > JSON_ENTRY_CAP {
         return Err(EntryTooLarge(name.to_string()).into());
+    }
+    // `collect.ps1` under Windows PowerShell 5.1 writes every entry with
+    // `Set-Content -Encoding UTF8`, which prepends a byte-order mark. serde
+    // rejects it at line 1 column 1, so a 5.1 bundle would fail outright and
+    // its context.json would silently fall back to no profiles.
+    if let Some(rest) = s.strip_prefix('\u{feff}') {
+        s = rest.to_string();
     }
     Ok(Some(s))
 }
@@ -938,6 +947,50 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("newer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `collect.ps1` writes under Windows PowerShell 5.1: every JSON
+    /// entry behind a UTF-8 byte-order mark, and the rule fields the script
+    /// could not fill as `null` rather than absent. Both readers go through
+    /// `read_entry_opt`, so this bundle must import with its profiles intact
+    /// rather than fail on the manifest or lose context.json to the fallback.
+    #[test]
+    fn a_powershell_5_bundle_with_byte_order_marks_imports() {
+        let dir = std::env::temp_dir().join(format!("fb-bundle-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("ps1.zip");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut z = zip::ZipWriter::new(file);
+        let opt = zip::write::SimpleFileOptions::default();
+        for (name, json) in [
+            (
+                "manifest.json",
+                r#"{"schema":1,"hostname":"PS-PC","os":"Windows Server 2025","collected_at":"2026-12-24T00:00:00.0000000Z","firebreak_version":"ps1","collector":"ps1"}"#,
+            ),
+            ("context.json", r#"{"iface_profiles":{"7":"Domain"}}"#),
+            (
+                "rules.json",
+                r#"[{"Name":"r1","DisplayName":"r1","Description":null,"Enabled":"True","Direction":"Inbound","Action":"Allow","Profile":"Any","Group":null,"Program":null,"Protocol":"TCP","LocalPort":"22","RemotePort":"Any","Service":null,"RemoteAddress":"Any","PolicyStoreSource":"PersistentStore","PolicyStoreSourceType":"Local"}]"#,
+            ),
+        ] {
+            z.start_file(name, opt).unwrap();
+            z.write_all("\u{feff}".as_bytes()).unwrap();
+            z.write_all(json.as_bytes()).unwrap();
+        }
+        z.start_file("events.evtx", opt).unwrap();
+        z.write_all(b"ElfFile\0fake").unwrap();
+        z.finish().unwrap();
+
+        let b = read_bundle(&zip_path).expect("a BOM-prefixed bundle must import");
+        assert_eq!(b.manifest.collector, "ps1");
+        assert_eq!(b.rules.len(), 1);
+        assert_eq!(
+            b.profiles.get(&7),
+            Some(&crate::scope::Profile::Domain),
+            "context.json must not be lost to the soft fallback"
+        );
+        let _ = std::fs::remove_file(&b.events_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

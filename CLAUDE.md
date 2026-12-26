@@ -145,13 +145,21 @@ machine to replay. Linux ships **totals** (`review.rs`) — a kernel counter is
 a gauge, so there is no event stream to give, only what has been banked.
 
 `firebreak --collect [path]` writes one; `firebreak --review <path>` opens it
-on either platform (`--no-ui` prints it instead, for a headless host). The
-reader needs no privileges and never touches the local firewall.
+(`--no-ui` prints it instead, for a headless host) and never touches the local
+firewall. `review::detect` tells the formats apart from the manifest
+(`backend` vs `collector`, or an `events.evtx`) and `main` routes on it: a
+totals bundle opens on either platform; a Windows bundle replays through
+`pipeline::import_bundle` on Windows and gets a one-line refusal elsewhere,
+because the replay needs the Windows event API (#46). `collect.ps1` under
+PowerShell 5.1 writes a UTF-8 BOM on every entry; `collect::read_entry_opt`
+strips it, so keep both readers on that function.
 
 - **Review mode is read-only, and not merely as a courtesy.** A bundle's rule
   names belong to the machine it came from; Windows names are InstanceIDs, so
   applying them here could edit a *local* rule that happens to share a name.
-  `App::read_only` blocks apply, enable, stop and reviewed marks, and a band
+  `App::read_only` blocks staging, apply, enable, stop and reviewed marks,
+  and the header drops Stop and Refresh now for the bundle's own snapshot
+  time; a band
   names the source host so a review window is never mistaken for a live one.
 - **The bundle carries its own `ScopeVocabulary`**, and review mode *adopts*
   it (`model::adopt_vocabulary`) rather than `set_vocabulary`'s first-call-
@@ -244,8 +252,9 @@ SHA-256 rather than implying a check that did not happen.
 Neither script is a packaging afterthought: they exist because Firebreak
 needs privilege, so "download and double-click" cannot work. Linux gets a
 desktop entry (`--install-desktop`, elevating through pkexec at launch);
-Windows gets a Start Menu shortcut whose target carries the
-`requireAdministrator` manifest. The winget manifests are **not** submitted
+Windows gets a Start Menu shortcut with the "Run as administrator" flag
+set (`install.ps1` sets the `.lnk`'s RunAs bit), so it starts elevated with
+no relay hop. The winget manifests are **not** submitted
 by any script — publishing there is a PR against `microsoft/winget-pkgs` and
 an owner's decision; run `install/winget/refresh.sh` first so the hash
 matches the published asset.
@@ -302,9 +311,15 @@ sweeping indeterminate block, never a filled bar, because a bar that reads
 
 ## Risk profile
 
-- **Requires admin (`requireAdministrator` manifest) by design**, not
-  oversight — `docs/least-privilege.md` is the standing survey of why:
-  every read in the evidence loop (Security log, audit policy, WFP filter
+- **Requires admin by design**, not oversight. The manifest is `asInvoker`
+  only so that `--version` and `--help` answer without UAC (#42); every
+  other path, the GUI included, is handed by `run()` to an elevated copy
+  (ShellExecute `runas`) whose stdout, stderr and exit code are relayed
+  back over named pipes (`elevation::run_elevated_relay`). The unelevated
+  process never reads or writes evidence itself: it relays or refuses, and
+  a declined prompt exits 1 with a message. Keep that gate at the top of
+  `run()`. `docs/least-privilege.md` is the standing survey of why every
+  read in the evidence loop (Security log, audit policy, WFP filter
   enum, the ACL-protected local DB) is admin-bound. Don't "fix" this
   without reading that doc first; it's a considered verdict, not drift.
   Linux needs root for the same reason: ufw's rule files, the iptables

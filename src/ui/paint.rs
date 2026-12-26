@@ -231,7 +231,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         detail_panel(app, ctx);
     }
     central(app, ctx);
-    if app.confirm_open {
+    if app.confirm_open && !app.read_only() {
         confirm_modal(app, ctx);
     }
     about_box(app, ctx);
@@ -404,7 +404,18 @@ fn header(app: &mut App, ctx: &egui::Context) {
                     },
                 );
                 ui.add_space(8.0);
-                if active {
+                if app.read_only() {
+                    // The bundle's own state, not this host's: a "Since just
+                    // now" over a Stop button reads as a live collection here.
+                    let when = app
+                        .ctx_info
+                        .last_ingest
+                        .as_deref()
+                        .map(|s| format!("Collected {}", time_util::relative(s)))
+                        .unwrap_or_else(|| "Collected at an unknown time".into());
+                    stat(ui, "Bundle snapshot", &when);
+                    ui.add_space(12.0);
+                } else if active {
                     let since = app
                         .ctx_info
                         .collection_started
@@ -527,7 +538,7 @@ fn header(app: &mut App, ctx: &egui::Context) {
                         app.settings_open = !app.settings_open;
                     }
                     settings_menu(app, ui, ctx, settings.rect, just_toggled);
-                    if active {
+                    if active && !app.read_only() {
                         ui.add_space(8.0);
                         if flat_button(ui, "Refresh now").clicked() {
                             if let (Some(db), Phase::Ready) = (app.db_path.clone(), app.phase) {
@@ -2811,11 +2822,15 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             r.target_enabled,
             partial,
         );
-        Some(ui.interact(
-            cb_rect.expand(3.0),
-            ui.id().with(("cb", ri)),
-            Sense::click(),
-        ))
+        // a review window shows the source host's state but cannot stage
+        // against it
+        (!app.read_only()).then(|| {
+            ui.interact(
+                cb_rect.expand(3.0),
+                ui.id().with(("cb", ri)),
+                Sense::click(),
+            )
+        })
     };
 
     // name (+ flag)
@@ -2885,7 +2900,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     let mut cx = cols.profiles.0 + CELL_PAD;
     // a scope chip on something Firebreak cannot change is a control that
     // stages an edit Apply will then silently drop
-    let editable = app.apply.is_none() && app.phase == Phase::Ready && r.rule.is_editable();
+    let editable = app.apply.is_none()
+        && app.phase == Phase::Ready
+        && r.rule.is_editable()
+        && !app.read_only();
     for (slot, (name, present)) in orig.iter().enumerate() {
         if !present {
             continue;
@@ -3178,9 +3196,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
 
     // interactions
     if let Some(name) = clicked_scope {
-        app.rows[ri].target_scopes.toggle(&name);
-    } else if cb_resp.is_some_and(|c| c.clicked()) && app.apply.is_none() && r.rule.is_editable() {
-        app.rows[ri].target_enabled = !app.rows[ri].target_enabled;
+        app.toggle_target_scope(ri, &name);
+    } else if cb_resp.is_some_and(|c| c.clicked()) {
+        app.toggle_target_enabled(ri);
     } else if rv_resp.is_some_and(|v| v.clicked()) {
         app.toggle_reviewed(ri);
     } else if resp.clicked() {
@@ -4793,7 +4811,7 @@ fn pad20(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 #[cfg(test)]
-mod menu_tests;
+mod review_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4818,5 +4836,76 @@ mod tests {
             }),
             "1.0 MB downloaded"
         );
+    }
+
+    // #52: the Settings menu offers no Windows-only action on Linux, and the
+    // Windows menu is unchanged.
+
+    /// The items that act on Windows-only evidence or state: Security-log
+    /// replay, the PowerShell collector, audit policy, %ProgramData%.
+    const WINDOWS_ONLY: [&str; 6] = [
+        "Import events from .evtx…",
+        "Import Firebreak export…",
+        "Save collection script (.ps1)…",
+        "Rescan entire log",
+        "Restore audit policy",
+        "Open data folder",
+    ];
+
+    /// Every label the open Settings menu paints, in paint order.
+    fn settings_menu_labels() -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        t::apply_style(&ctx);
+        let mut app = App::base(None);
+        let mut labels = Vec::new();
+        // the second pass is the one measured: fonts set by the style land
+        // on the pass after they are installed
+        for _ in 0..2 {
+            app.settings_open = true;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let anchor = Rect::from_min_size(Pos2::new(400.0, 0.0), Vec2::splat(20.0));
+                    settings_menu(&mut app, ui, ctx, anchor, true);
+                });
+            });
+            labels.clear();
+            out.shapes
+                .iter()
+                .for_each(|c| collect(&c.shape, &mut labels));
+        }
+        labels
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn settings_menu_lists_no_windows_only_action() {
+        let labels = settings_menu_labels();
+        assert_eq!(
+            labels,
+            [
+                "Export usage to CSV…",
+                "Check for updates…",
+                "About Firebreak"
+            ]
+        );
+        for item in WINDOWS_ONLY {
+            assert!(!labels.iter().any(|l| l == item), "{item} offered");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_menu_keeps_every_windows_action() {
+        let mut expected = vec!["Export usage to CSV…"];
+        expected.extend(WINDOWS_ONLY);
+        expected.extend(["Check for updates…", "About Firebreak"]);
+        assert_eq!(settings_menu_labels(), expected);
     }
 }
