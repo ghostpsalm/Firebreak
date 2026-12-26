@@ -231,7 +231,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         detail_panel(app, ctx);
     }
     central(app, ctx);
-    if app.confirm_open {
+    if app.confirm_open && !app.read_only() {
         confirm_modal(app, ctx);
     }
     about_box(app, ctx);
@@ -404,7 +404,18 @@ fn header(app: &mut App, ctx: &egui::Context) {
                     },
                 );
                 ui.add_space(8.0);
-                if active {
+                if app.read_only() {
+                    // The bundle's own state, not this host's: a "Since just
+                    // now" over a Stop button reads as a live collection here.
+                    let when = app
+                        .ctx_info
+                        .last_ingest
+                        .as_deref()
+                        .map(|s| format!("Collected {}", time_util::relative(s)))
+                        .unwrap_or_else(|| "Collected at an unknown time".into());
+                    stat(ui, "Bundle snapshot", &when);
+                    ui.add_space(12.0);
+                } else if active {
                     let since = app
                         .ctx_info
                         .collection_started
@@ -527,7 +538,7 @@ fn header(app: &mut App, ctx: &egui::Context) {
                         app.settings_open = !app.settings_open;
                     }
                     settings_menu(app, ui, ctx, settings.rect, just_toggled);
-                    if active {
+                    if active && !app.read_only() {
                         ui.add_space(8.0);
                         if flat_button(ui, "Refresh now").clicked() {
                             if let (Some(db), Phase::Ready) = (app.db_path.clone(), app.phase) {
@@ -2793,11 +2804,15 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             r.target_enabled,
             partial,
         );
-        Some(ui.interact(
-            cb_rect.expand(3.0),
-            ui.id().with(("cb", ri)),
-            Sense::click(),
-        ))
+        // a review window shows the source host's state but cannot stage
+        // against it
+        (!app.read_only()).then(|| {
+            ui.interact(
+                cb_rect.expand(3.0),
+                ui.id().with(("cb", ri)),
+                Sense::click(),
+            )
+        })
     };
 
     // name (+ flag)
@@ -2867,7 +2882,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     let mut cx = cols.profiles.0 + CELL_PAD;
     // a scope chip on something Firebreak cannot change is a control that
     // stages an edit Apply will then silently drop
-    let editable = app.apply.is_none() && app.phase == Phase::Ready && r.rule.is_editable();
+    let editable = app.apply.is_none()
+        && app.phase == Phase::Ready
+        && r.rule.is_editable()
+        && !app.read_only();
     for (slot, (name, present)) in orig.iter().enumerate() {
         if !present {
             continue;
@@ -3160,9 +3178,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
 
     // interactions
     if let Some(name) = clicked_scope {
-        app.rows[ri].target_scopes.toggle(&name);
-    } else if cb_resp.is_some_and(|c| c.clicked()) && app.apply.is_none() && r.rule.is_editable() {
-        app.rows[ri].target_enabled = !app.rows[ri].target_enabled;
+        app.toggle_target_scope(ri, &name);
+    } else if cb_resp.is_some_and(|c| c.clicked()) {
+        app.toggle_target_enabled(ri);
     } else if rv_resp.is_some_and(|v| v.clicked()) {
         app.toggle_reviewed(ri);
     } else if resp.clicked() {
@@ -4773,6 +4791,9 @@ fn pad20(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         ui.add_space(20.0);
     });
 }
+
+#[cfg(test)]
+mod review_tests;
 
 #[cfg(test)]
 mod tests {
