@@ -908,6 +908,22 @@ impl App {
         self.review_source.is_some()
     }
 
+    /// Whether any usage evidence exists to show, the one answer the header
+    /// and the drawer both read (#67). Windows rows carry everything kept in
+    /// the store, including evidence from before a Stop, while
+    /// `events_processed` only counts this run; Linux and bundle rows carry
+    /// `Some(0)` for a measured rule. Asking either alone let the header say
+    /// "never collected" over a drawer count, or the drawer show a measured
+    /// zero with nothing measured behind it.
+    pub(crate) fn evidence_collected(&self) -> bool {
+        self.ctx_info.events_processed > 0
+            || self.rows.iter().any(|r| {
+                r.usage
+                    .as_ref()
+                    .is_some_and(|u| u.allow_count + u.block_count > 0)
+            })
+    }
+
     /// The bundle being reviewed, if this is a review window.
     pub(crate) fn review_source(&self) -> Option<&str> {
         self.review_source.as_deref()

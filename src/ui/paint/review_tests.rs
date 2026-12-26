@@ -7,7 +7,7 @@ use crate::ui::review_tests::review_app;
 
 /// Every text the given panel paints, measured on the second pass: fonts
 /// set by the style land on the pass after they are installed.
-fn painted(app: &mut App, panel: fn(&mut App, &egui::Context)) -> Vec<String> {
+pub(super) fn painted(app: &mut App, panel: fn(&mut App, &egui::Context)) -> Vec<String> {
     fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),

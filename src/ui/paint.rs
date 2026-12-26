@@ -430,10 +430,22 @@ fn header(app: &mut App, ctx: &egui::Context) {
                         app.stop_auditing(ctx);
                     }
                     ui.add_space(12.0);
-                } else if app.ctx_info.events_processed > 0 {
+                } else if app.evidence_collected() {
                     // Stopped, but evidence was collected before that. Saying
                     // "no usage data has ever been collected" over a real
                     // total is how someone concludes a busy rule is unused.
+                    // The store keeps no event total, and summing the rows
+                    // would over-count (one event credits overlapping
+                    // rules), so stored evidence is named without a number.
+                    let value = if app.ctx_info.events_processed > 0 {
+                        format!(
+                            "{} {} collected before it stopped",
+                            t::fmt_thousands(app.ctx_info.events_processed as i64),
+                            measured_noun()
+                        )
+                    } else {
+                        "Evidence from an earlier collection is kept".to_string()
+                    };
                     stat(
                         ui,
                         if cfg!(target_os = "linux") {
@@ -441,11 +453,7 @@ fn header(app: &mut App, ctx: &egui::Context) {
                         } else {
                             "Auditing is off"
                         },
-                        &format!(
-                            "{} {} collected before it stopped",
-                            t::fmt_thousands(app.ctx_info.events_processed as i64),
-                            measured_noun()
-                        ),
+                        &value,
                     );
                 } else {
                     stat(
@@ -3423,6 +3431,9 @@ fn empty_state(app: &mut App, ui: &mut egui::Ui) {
 
 fn detail_panel(app: &mut App, ctx: &egui::Context) {
     let Some(ri) = app.selected else { return };
+    // Same source as the header (#67): with nothing collected a count, even
+    // zero, would claim a measurement.
+    let collected = app.ctx_info.auditing_active || app.evidence_collected();
     egui::SidePanel::right("detail")
         .exact_width(300.0)
         .resizable(false)
@@ -3557,7 +3568,7 @@ fn detail_panel(app: &mut App, ctx: &egui::Context) {
 
                     // evidence
                     ui.add_space(12.0);
-                    if let Some(u) = &r.usage {
+                    if let Some(u) = r.usage.as_ref().filter(|_| collected) {
                         let total = u.allow_count + u.block_count;
                         pad_label(
                             ui,
@@ -4812,6 +4823,9 @@ fn pad20(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 #[cfg(test)]
 mod review_tests;
+
+#[cfg(test)]
+mod evidence_tests;
 
 #[cfg(test)]
 mod tests {
