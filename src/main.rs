@@ -2675,4 +2675,51 @@ mod tests {
         }
         assert!(matches!(launch(&relayed, false), Launch::Refuse));
     }
+
+    /// The README's Windows Server note is the documented route on a host
+    /// with no window (#34), so every command it gives must be one the parser
+    /// takes, and the log size it quotes must be the size `enable` sets.
+    #[test]
+    fn readme_windows_server_note_matches_the_cli_and_log_size() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("### Windows Server").expect("the note exists");
+        let rest = &readme[start + 3..];
+        let note = &rest[..rest.find("\n#").unwrap_or(rest.len())];
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        for cmd in [
+            "firebreak enable",
+            "firebreak status",
+            "firebreak report",
+            "firebreak rules --unused",
+            "firebreak restore",
+            "firebreak collect",
+            "firebreak review <bundle>",
+            "firebreak --export-support",
+            "--check-update",
+            "--dump-filters",
+        ] {
+            assert!(note.contains(cmd), "the note names `{cmd}`");
+        }
+        assert!(parse(&["enable"]).enable_only);
+        assert!(parse(&["status"]).status);
+        assert!(parse(&["report"]).report_cmd);
+        let r = parse(&["rules", "--unused"]);
+        assert!(r.rules && r.rules_filter.unused);
+        assert!(parse(&["restore"]).restore_audit);
+        assert_eq!(parse(&["collect"]).collect, Some(None));
+        assert_eq!(parse(&["review", "b.zip"]).review, Some("b.zip".into()));
+        assert!(parse(&["--export-support"]).export_support);
+        assert!(parse(&["--check-update"]).check_update);
+        assert!(parse(&["--dump-filters"]).dump_filters);
+
+        let mib = crate::audit_control::DEFAULT_SECURITY_LOG_BYTES / (1024 * 1024);
+        assert!(
+            note.contains(&format!("to {mib} MiB")),
+            "the note quotes the size enable raises the log to ({mib} MiB)"
+        );
+        assert!(
+            note.contains("never lowers it"),
+            "and says it only ever raises it"
+        );
+    }
 }
