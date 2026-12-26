@@ -26,25 +26,44 @@ administrator rights.
 
 ### Windows Server
 
-- **Verified** on Server 2022 Datacenter (Desktop Experience, domain-joined):
-  the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
+- **Verified** with v0.7.82 on Server 2022 Datacenter, build 20348 (Desktop
+  Experience, domain-joined), on 2026-12-16: the installer and its Start Menu
+  shortcut, `--check-update`, and `--dump-filters`, which read all 722 WFP
   filters in under half a second.
-- **Not yet verified:** a full collection run on Server, the window on Server
-  Core, and the window on a VM without a GPU. The window renders through
-  Direct3D 12, falling back to WARP (Windows' built-in software renderer)
-  when there is no GPU, and then to OpenGL 2.0. If none of them starts,
-  Firebreak says so instead of exiting silently. The command line
-  (`firebreak report`, `firebreak rules`) needs no display.
+- **Not yet verified:** a full collection run on Server (enable → events →
+  report), the window on Desktop Experience, the window on Server Core, and
+  the window on a VM without a GPU. The window renders through Direct3D 12,
+  falling back to WARP (Windows' built-in software renderer) when there is no
+  GPU, and then to OpenGL 2.0. If none of them starts, Firebreak says so
+  instead of exiting silently. After a collection run, `firebreak
+  --export-support` also checks that connection directions are decoded the
+  right way round (#9): its bundle ends that check with a verdict such as
+  CONSISTENT or INVERTED.
+- **On Server Core, or any host with no display,** use the command line, which
+  needs no window. From an elevated console: `firebreak enable`, let evidence
+  accrue, check on it with `firebreak status`, read it with `firebreak report`
+  or `firebreak rules --unused`, and `firebreak restore` when you are done.
+  Or run `firebreak collect` there and open the bundle with `firebreak review
+  <bundle>` on a Windows workstation, read-only (see
+  [Audit another PC](#audit-another-pc-offline)). Where there is no Start
+  Menu, the installer's `-NoShortcut` switch skips the shortcut
+  (`install/README.md`).
 - **Before enabling auditing on a busy server** (a domain controller, a
   management or cluster-orchestration host), weigh the Security log. Connection
-  auditing records every allowed and blocked connection. Firebreak raises the
-  log's maximum size when it enables auditing, but on a chatty host older
-  security events still roll off faster than before. Check that this suits your
-  retention, or start on a quieter server. `firebreak restore` puts both the
-  audit policy and the log size back.
+  auditing records every allowed and blocked connection as one event of a few
+  hundred bytes. Firebreak raises the log's maximum size to 512 MiB when it
+  enables auditing, if it is smaller (it never lowers it). By that estimate
+  512 MiB holds on the order of a million connections; on a chatty host older
+  security events still roll off faster than before. Check the current size
+  and retention first with `wevtutil gli Security`, and on a domain controller
+  set a larger maximum yourself (`wevtutil sl Security /ms:<bytes>`) or start
+  on a quieter server. `firebreak restore` puts both the audit policy and the
+  log size back.
 - **On a domain-joined host, Group Policy can switch auditing back off** at its
-  next refresh. `firebreak status` warns when collection Firebreak enabled is
-  now off, and Firebreak's own Stop button did not do it.
+  next refresh. The verification host above had a `firebreak.db` from an
+  earlier run, but auditing had since been turned off. `firebreak status`
+  warns when collection Firebreak enabled is now off, and Firebreak's own Stop
+  button did not do it.
 
 ## Start collecting early (important)
 
