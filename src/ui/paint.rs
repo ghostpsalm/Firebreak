@@ -2793,6 +2793,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     // control on it would imply Firebreak could turn the host's default
     // verdict off, which it cannot and must not look able to.
     let synthetic = r.is_default_policy();
+    let locked = app.read_only();
     let cb_resp = if synthetic {
         None
     } else {
@@ -2803,16 +2804,19 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             pending,
             r.target_enabled,
             partial,
+            locked,
         );
         // a review window shows the source host's state but cannot stage
-        // against it
-        (!app.read_only()).then(|| {
-            ui.interact(
-                cb_rect.expand(3.0),
-                ui.id().with(("cb", ri)),
-                Sense::click(),
-            )
-        })
+        // against it: the box is drawn greyed and only ever senses hover
+        Some(ui.interact(
+            cb_rect.expand(3.0),
+            ui.id().with(("cb", ri)),
+            if locked {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        ))
     };
 
     // name (+ flag)
@@ -3179,17 +3183,23 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     // interactions
     if let Some(name) = clicked_scope {
         app.toggle_target_scope(ri, &name);
-    } else if cb_resp.is_some_and(|c| c.clicked()) {
+    } else if !locked && cb_resp.as_ref().is_some_and(|c| c.clicked()) {
         app.toggle_target_enabled(ri);
     } else if rv_resp.is_some_and(|v| v.clicked()) {
         app.toggle_reviewed(ri);
     } else if resp.clicked() {
         app.selected = if selected { None } else { Some(ri) };
     }
-    if resp.hovered() {
+    if locked && cb_resp.as_ref().is_some_and(|c| c.hovered()) {
+        if let Some(c) = cb_resp {
+            c.on_hover_text(READ_ONLY_CHECKBOX_TIP);
+        }
+    } else if resp.hovered() {
         resp.on_hover_text(tip);
     }
 }
+
+const READ_ONLY_CHECKBOX_TIP: &str = "Read-only — this bundle describes another machine";
 
 enum RowApply {
     Queued,
@@ -3282,6 +3292,7 @@ fn apps_summary(r: &super::RuleRow) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CbMark {
     Check,
     Dash,
@@ -3290,6 +3301,9 @@ enum CbMark {
 
 /// `partial` = the rule stays enabled but its profile scope was narrowed —
 /// drawn as an indeterminate dash, the standard tri-state affordance.
+/// `locked` = a review window: the mark still says what the source host had,
+/// but in disabled grey with no accent, so the box does not invite a change
+/// the window will refuse (#68).
 fn draw_checkbox(
     p: &egui::Painter,
     rect: Rect,
@@ -3297,20 +3311,9 @@ fn draw_checkbox(
     pending: bool,
     target: bool,
     partial: bool,
+    locked: bool,
 ) {
-    let (border, fill, mark, mark_col) = if partial {
-        (t::ACCENT(), t::TABLE_BG(), CbMark::Dash, t::ACCENT())
-    } else if pending {
-        if target {
-            (t::ACCENT(), t::ACCENT(), CbMark::Check, Color32::WHITE)
-        } else {
-            (t::ACCENT(), t::TABLE_BG(), CbMark::None, t::INK())
-        }
-    } else if saved_on {
-        (t::CB_SAVED_BORDER(), t::TABLE_BG(), CbMark::Check, t::INK())
-    } else {
-        (t::CB_EMPTY_BORDER(), t::TABLE_BG(), CbMark::None, t::INK())
-    };
+    let (border, fill, mark, mark_col) = checkbox_style(saved_on, pending, target, partial, locked);
     p.rect(rect, 0.0, fill, Stroke::new(1.5_f32, border));
     match mark {
         CbMark::Check => glyph::check(p, rect.center(), 9.0, mark_col),
@@ -3323,6 +3326,40 @@ fn draw_checkbox(
         }
         CbMark::None => {}
     }
+}
+
+/// Border, fill, mark and mark colour for one checkbox state.
+fn checkbox_style(
+    saved_on: bool,
+    pending: bool,
+    target: bool,
+    partial: bool,
+    locked: bool,
+) -> (Color32, Color32, CbMark, Color32) {
+    let mark = if partial {
+        CbMark::Dash
+    } else if (pending && target) || (!pending && saved_on) {
+        CbMark::Check
+    } else {
+        CbMark::None
+    };
+    if locked {
+        return (t::BORDER_LIGHT(), t::TABLE_BG(), mark, t::DISABLED());
+    }
+    let (border, fill, mark_col) = if partial {
+        (t::ACCENT(), t::TABLE_BG(), t::ACCENT())
+    } else if pending {
+        if target {
+            (t::ACCENT(), t::ACCENT(), Color32::WHITE)
+        } else {
+            (t::ACCENT(), t::TABLE_BG(), t::INK())
+        }
+    } else if saved_on {
+        (t::CB_SAVED_BORDER(), t::TABLE_BG(), t::INK())
+    } else {
+        (t::CB_EMPTY_BORDER(), t::TABLE_BG(), t::INK())
+    };
+    (border, fill, mark, mark_col)
 }
 
 fn draw_listen_chip(p: &egui::Painter, top_left: Pos2, text: &str) {
