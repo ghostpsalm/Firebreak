@@ -231,7 +231,8 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      COLLECTION:\n\
                      \x20 --collect [path]  export an offline audit bundle (rules + network\n\
                      \x20                   profiles + filtered Security events) as a .zip for\n\
-                     \x20                   review on another machine. Default: the Desktop.\n\
+                     \x20                   review on another Windows machine. Default: the\n\
+                     \x20                   Desktop.\n\
                      \x20 --enable-only     enable connection auditing, snapshot the rule set,\n\
                      \x20                   and exit without opening the UI. Records the prior\n\
                      \x20                   audit state first so --restore-audit can undo it.\n\
@@ -261,7 +262,10 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
                      \x20                   it describes another machine, so nothing in that\n\
                      \x20                   window can change this host's firewall. Needs no\n\
-                     \x20                   privileges on Linux. Add --no-ui for a text report.\n\n\
+                     \x20                   privileges on Linux. Add --no-ui for a text report.\n\
+                     \x20                   A Linux bundle opens on either platform; a Windows\n\
+                     \x20                   bundle carries a Security log, which only Windows\n\
+                     \x20                   can replay, so it opens only on Windows.\n\n\
                      DESKTOP (Linux):\n\
                      \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
                      \x20                   from the application menu. It asks for authorisation\n\
@@ -485,7 +489,12 @@ fn run() -> Result<()> {
     };
     #[cfg(not(windows))]
     let args = parse_args();
+    run_with(args)
+}
 
+/// Everything after the launch gate, given the parsed arguments. Apart
+/// from `run` so tests can drive it without the Windows elevation relay.
+fn run_with(args: Args) -> Result<()> {
     if args.ui_preview {
         return preview::run();
     }
@@ -500,19 +509,44 @@ fn run() -> Result<()> {
     // before every platform branch for exactly that reason.
     if let Some(path) = &args.review {
         mark(&args.db_path, telemetry::Feature::Review);
-        let bundle = review::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let source = format!(
-            "{} ({}) collected {}",
-            bundle.manifest.hostname, bundle.manifest.os, bundle.manifest.collected_at
-        );
-        let result = review::to_result(bundle);
-        // A bundle is often reviewed on a box with no display — a server
-        // over SSH. Print it there rather than failing at the window.
-        if args.no_ui {
-            review::print_report(&result, &source);
-            return Ok(());
+        // Two formats, two readers (#46): the totals format renders anywhere,
+        // a Windows bundle's Security log replays only through EvtQuery.
+        match review::detect(path).with_context(|| format!("reading {}", path.display()))? {
+            review::BundleKind::Totals => {
+                let bundle =
+                    review::read(path).with_context(|| format!("reading {}", path.display()))?;
+                let source = format!(
+                    "{} ({}) collected {}",
+                    bundle.manifest.hostname, bundle.manifest.os, bundle.manifest.collected_at
+                );
+                let result = review::to_result(bundle);
+                // A bundle is often reviewed on a box with no display — a
+                // server over SSH. Print it there rather than failing at the
+                // window.
+                if args.no_ui {
+                    review::print_report(&result, &source);
+                    return Ok(());
+                }
+                return ui::run_review(result, source);
+            }
+            review::BundleKind::Windows(m) => {
+                // One line, no context: the whole answer is which platform
+                // can open it.
+                #[cfg(not(windows))]
+                bail!("{}", review::windows_bundle_refusal(path, &m));
+                #[cfg(windows)]
+                {
+                    let source = windows_review_source(&m);
+                    let result = import_for_review(path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    if args.no_ui {
+                        out!("{}", windows_review_text(&result, &source));
+                        return Ok(());
+                    }
+                    return ui::run_review(result, source);
+                }
+            }
         }
-        return ui::run_review(result, source);
     }
 
     // Updating is independent of the firewall backend, and on a headless
@@ -846,7 +880,11 @@ fn run_windows(args: Args) -> Result<()> {
         let out = path.unwrap_or_else(collect::default_bundle_path);
         collect::collect(&out, &|s: &str| outln!("{s}"))?;
         outln!("Bundle written to:\n  {}", out.display());
-        outln!("Open it on your analysis machine: Settings -> Import Firebreak export...");
+        outln!(
+            "Open it with Firebreak on Windows:  firebreak --review {} \
+             (or Settings -> Import Firebreak export...)",
+            out.display()
+        );
         return Ok(());
     }
     if args.restore_audit {
@@ -1228,6 +1266,45 @@ fn linux_report_text(
         }
     }
 
+    out
+}
+
+/// Replay a Windows bundle's Security log into a throwaway store.
+///
+/// The store gets a fresh directory of its own: `Store::open` refuses a
+/// parent not owned by Administrators/SYSTEM, which a bare `%TEMP%` usually
+/// is not, and a directory created here is admin-only from the start.
+#[cfg(windows)]
+fn import_for_review(path: &std::path::Path) -> Result<pipeline::AnalysisResult> {
+    model::set_vocabulary(model::ScopeVocabulary::windows_profiles());
+    let dir = syspath::scratch_path("review", "d");
+    let result = pipeline::import_bundle(&dir.join("review.db"), path, true, &progress);
+    // The rows are built; nothing reads the store again.
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// The source-host band for a Windows bundle, from its own manifest.
+#[cfg(any(windows, test))]
+fn windows_review_source(m: &collect::Manifest) -> String {
+    format!("{} ({}) collected {}", m.hostname, m.os, m.collected_at)
+}
+
+/// `review --no-ui` for a Windows bundle: the same header the totals report
+/// opens with, so a review is never mistaken for this host's own report,
+/// then the Windows report over the replayed events.
+#[cfg(any(windows, test))]
+fn windows_review_text(result: &pipeline::AnalysisResult, source: &str) -> String {
+    let mut out = format!(
+        "Reviewing: {source}\nRead-only — this describes another machine's firewall.\n\n\
+         Ingested {} events ({} unattributed).\n",
+        result.ctx.events_processed, result.ctx.unmatched_events
+    );
+    if !result.ctx.note.is_empty() {
+        out.push_str(&format!("Note: {}\n", result.ctx.note));
+    }
+    out.push('\n');
+    out.push_str(&wfp_report_text(result));
     out
 }
 
@@ -1940,6 +2017,82 @@ mod tests {
             );
         }
 
+        /// `review --no-ui` on a Windows bundle (#46): the read-only header
+        /// comes first, so the report can never be read as this host's own,
+        /// and the synthetic default row stays out of it like everywhere else.
+        #[test]
+        fn a_windows_review_says_whose_firewall_it_describes() {
+            let synthetic = crate::default_policy::row(
+                crate::default_policy::Verdict::Drop,
+                "Domain,Private,Public",
+                "Domain: DefaultInboundAction is Block",
+                "everything else".into(),
+            );
+            let mut res = result(vec![row(rule("ssh", None)), synthetic], None);
+            res.ctx.events_processed = 12;
+            res.ctx.unmatched_events = 3;
+            res.ctx.note = "Reviewing an export from WIN-PC".into();
+            let text = crate::windows_review_text(&res, "WIN-PC (Windows) collected 2026-12-24");
+
+            assert!(
+                text.starts_with(
+                    "Reviewing: WIN-PC (Windows) collected 2026-12-24\n\
+                     Read-only — this describes another machine's firewall.\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("Ingested 12 events (3 unattributed)."),
+                "{text}"
+            );
+            assert!(
+                text.contains("Note: Reviewing an export from WIN-PC"),
+                "{text}"
+            );
+            assert!(text.contains("  ssh [Inbound]"), "{text}");
+            assert!(!text.contains("(default) everything else"), "{text}");
+        }
+
+        /// The header `review --no-ui` prints over a Windows bundle names the
+        /// collecting host as its manifest records it (#46): detection hands the
+        /// parsed `collect::Manifest` on, and the band is built from that.
+        #[test]
+        fn a_detected_windows_bundle_heads_its_review_with_the_source_host() {
+            use std::io::Write;
+            let dir = std::env::temp_dir().join(format!("fb-review-band-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("b.zip");
+            {
+                let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+                let opt = zip::write::SimpleFileOptions::default();
+                z.start_file("manifest.json", opt).unwrap();
+                z.write_all(
+                    br#"{"schema":1,"hostname":"WIN-PC","os":"Windows 11","collected_at":"2026-12-24T00:00:00Z","firebreak_version":"0.7.90","collector":"exe"}"#,
+                )
+                .unwrap();
+                z.start_file("events.evtx", opt).unwrap();
+                z.write_all(b"ElfFile\0fake").unwrap();
+                z.finish().unwrap();
+            }
+            let kind = crate::review::detect(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            let m = match kind.expect("a Windows bundle is recognised") {
+                crate::review::BundleKind::Windows(m) => m,
+                crate::review::BundleKind::Totals => panic!("routed to the totals reader"),
+            };
+            let source = crate::windows_review_source(&m);
+            assert_eq!(source, "WIN-PC (Windows 11) collected 2026-12-24T00:00:00Z");
+            let text =
+                crate::windows_review_text(&result(vec![row(rule("ssh", None))], None), &source);
+            assert!(
+                text.starts_with(
+                    "Reviewing: WIN-PC (Windows 11) collected 2026-12-24T00:00:00Z\n\
+                     Read-only — this describes another machine's firewall.\n"
+                ),
+                "{text}"
+            );
+        }
+
         /// A host whose profiles could not be read is reported as unknown,
         /// never as a deny (CLAUDE.md, "The default-inbound row"). Claiming a
         /// block that is not there tells someone an exposed port is shut.
@@ -1960,6 +2113,42 @@ mod tests {
         }
     }
 
+    /// The CLI half of #46, through `run` itself: a bundle `collect` wrote on
+    /// Windows used to reach the totals reader and die on a serde error about
+    /// `backend`. Off Windows it now gets a one-line answer naming the
+    /// platform that can open it, with no context stacked under it.
+    #[cfg(not(windows))]
+    #[test]
+    fn reviewing_a_windows_bundle_here_names_windows_in_one_line() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fb-run-review-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("b.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("manifest.json", opt).unwrap();
+            z.write_all(
+                br#"{"schema":1,"hostname":"WIN-PC","os":"Windows","collected_at":"2026-12-24T00:00:00Z","firebreak_version":"0.7.90","collector":"exe"}"#,
+            )
+            .unwrap();
+            z.start_file("events.evtx", opt).unwrap();
+            z.write_all(b"ElfFile\0fake").unwrap();
+            z.finish().unwrap();
+        }
+        let mut args = parse(&["review", path.to_str().unwrap()]);
+        args.db_path = dir.join("unused.db");
+
+        let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
+        let msg = err.to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.chain().count(), 1, "no context under it: {err:?}");
+        assert!(!msg.contains('\n'), "{msg}");
+        assert!(msg.contains("Windows audit bundle from WIN-PC"), "{msg}");
+        assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
+        assert!(!msg.contains("backend"), "{msg}");
+    }
+
     #[test]
     fn egui_extras_is_not_a_dependency() {
         // Nothing uses it; dead dependencies are deleted, not carried (#35).
@@ -1975,7 +2164,7 @@ mod tests {
         // up yet" while detection already supported it (#35). Read main's own
         // body, joined across line continuations, so a rewrap cannot fail it.
         let src = include_str!("main.rs");
-        let start = src.find("fn run() -> Result<()> {").unwrap();
+        let start = src.find("fn run_with(args: Args) -> Result<()> {").unwrap();
         let end = start + src[start..].find("\nfn run_update(").unwrap();
         let body = src[start..end]
             .replace("\\\n", " ")

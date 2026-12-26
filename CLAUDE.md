@@ -145,8 +145,14 @@ machine to replay. Linux ships **totals** (`review.rs`) — a kernel counter is
 a gauge, so there is no event stream to give, only what has been banked.
 
 `firebreak --collect [path]` writes one; `firebreak --review <path>` opens it
-on either platform (`--no-ui` prints it instead, for a headless host). The
-reader needs no privileges and never touches the local firewall.
+(`--no-ui` prints it instead, for a headless host) and never touches the local
+firewall. `review::detect` tells the formats apart from the manifest
+(`backend` vs `collector`, or an `events.evtx`) and `main` routes on it: a
+totals bundle opens on either platform; a Windows bundle replays through
+`pipeline::import_bundle` on Windows and gets a one-line refusal elsewhere,
+because the replay needs the Windows event API (#46). `collect.ps1` under
+PowerShell 5.1 writes a UTF-8 BOM on every entry; `collect::read_entry_opt`
+strips it, so keep both readers on that function.
 
 - **Review mode is read-only, and not merely as a courtesy.** A bundle's rule
   names belong to the machine it came from; Windows names are InstanceIDs, so
