@@ -258,7 +258,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20                   state, rules, filters, and an event attribution\n\
                      \x20                   probe. Review/redact before sharing.\n\
                      \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
-                     REVIEW (both platforms):\n\
+                     REVIEW (a Linux bundle opens anywhere, a Windows bundle only on Windows):\n\
                      \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
                      \x20                   it describes another machine, so nothing in that\n\
                      \x20                   window can change this host's firewall. Needs no\n\
@@ -533,7 +533,23 @@ fn run_with(args: Args) -> Result<()> {
                 // One line, no context: the whole answer is which platform
                 // can open it.
                 #[cfg(not(windows))]
-                bail!("{}", review::windows_bundle_refusal(path, &m));
+                {
+                    use std::io::IsTerminal;
+                    return Err(refuse_visibly(
+                        review::windows_bundle_refusal(path, &m),
+                        args.no_ui,
+                        std::io::stderr().is_terminal(),
+                        |msg| {
+                            // With no display, stderr and exit 1 still say
+                            // it. A test must never open a window, so there
+                            // it says on stdout what the window would show.
+                            #[cfg(not(test))]
+                            let _ = ui::show_message(msg);
+                            #[cfg(test)]
+                            outln!("{}{msg}", main_review_tests::SHOWN);
+                        },
+                    ));
+                }
                 #[cfg(windows)]
                 {
                     let source = windows_review_source(&m);
@@ -710,6 +726,24 @@ fn start_ping(args: &Args, backend: &str) -> Option<telemetry::Ping> {
         telemetry::mark(&store, f);
     }
     telemetry::maybe_send(&store, backend, args.no_telemetry)
+}
+
+/// A refusal that would otherwise reach only stderr. Launched from a file
+/// manager there is no terminal to read it, and a bare exit 1 is a silent
+/// failure (#68), so it is shown in a window as well — unless the user asked
+/// for no window, or a terminal is already there to read stderr. `show` is
+/// the seam the tests replace; the live one opens [`ui::show_message`].
+#[cfg(not(windows))]
+fn refuse_visibly(
+    msg: String,
+    no_ui: bool,
+    attended: bool,
+    show: impl FnOnce(&str),
+) -> anyhow::Error {
+    if !no_ui && !attended {
+        show(&msg);
+    }
+    anyhow::anyhow!(msg)
 }
 
 /// Note a feature as used, best effort.
@@ -1458,6 +1492,9 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 }
 
 #[cfg(test)]
+mod main_review_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         audit_off_notice, launch, parse_args_from, printable_or_blank, progress_line, version_line,
@@ -2189,7 +2226,7 @@ mod tests {
     }
 
     /// `(exit code, stdout, stderr)` of parsing `argv` in a child.
-    fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
+    pub(super) fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

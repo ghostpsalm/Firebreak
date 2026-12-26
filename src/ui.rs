@@ -1816,6 +1816,57 @@ pub fn run_review(result: crate::pipeline::AnalysisResult, source: String) -> an
     })
 }
 
+/// A plain message window with a Close button, for an answer that would
+/// otherwise go only to a stderr nobody is reading — a launch from a file
+/// manager or a desktop entry (#68). Windows has `MessageBoxW` for this
+/// (see `renderer::show_failure`); Linux has no such call, and zenity or
+/// kdialog may not be installed, so it is a small egui window instead. Not
+/// built for tests: they replace it, and must never open a window.
+#[cfg(all(not(windows), not(test)))]
+pub fn show_message(text: &str) -> anyhow::Result<()> {
+    struct Message(String);
+    impl eframe::App for Message {
+        fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.0)
+                            .font(t::sans(13.0))
+                            .color(t::INK()),
+                    )
+                    .wrap(),
+                );
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                    if ui.button("Close").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        }
+    }
+    let options = || eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(Vec2::new(480.0, 200.0))
+            .with_resizable(false)
+            .with_icon(std::sync::Arc::new(app_icon()))
+            .with_title("Firebreak"),
+        ..Default::default()
+    };
+    let text = text.to_owned();
+    open_window(
+        renderer::order(),
+        |backend, app| {
+            eframe::run_native("firebreak", backend.options(options()), app)
+                .map_err(|e| e.to_string())
+        },
+        move |cc| {
+            t::apply_style(&cc.egui_ctx);
+            Box::new(Message(text))
+        },
+    )
+}
+
 // ---- platform apply seam ----
 //
 // Windows toggles a flag on a rule through Set-NetFirewallRule. Linux has no
