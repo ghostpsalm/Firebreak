@@ -1,5 +1,6 @@
 {
   "auto_merge": true,
+  "ticket_concurrency": 1,
   "required_checks": [
     {
       "name": "gate",
