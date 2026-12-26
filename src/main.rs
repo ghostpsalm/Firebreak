@@ -373,6 +373,7 @@ fn check_combination(args: &Args) -> Result<(), String> {
 /// would write them unfolded, past the console sink (#47). Same text, same
 /// exit code.
 fn main() {
+    progress_clock();
     if let Err(e) = run() {
         console::err(&format!("Error: {e:?}\n"));
         std::process::exit(1);
@@ -888,8 +889,21 @@ fn run_windows(args: Args) -> Result<()> {
 }
 
 /// Progress for a CLI run, kept off stdout so stdout carries only the answer.
+/// Each line carries the time since start, so one run is its own phase
+/// profile (#43).
 fn progress(s: &str) {
-    errln!("{s}");
+    errln!("{}", progress_line(progress_clock().elapsed(), s));
+}
+
+/// When the process started, as far as progress timing is concerned.
+fn progress_clock() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// `[  3.2s] Loading…` — ASCII, fixed width so the phases line up.
+fn progress_line(elapsed: std::time::Duration, s: &str) -> String {
+    format!("[{:>5.1}s] {s}", elapsed.as_secs_f64())
 }
 
 /// JSON goes out as UTF-8 and unfolded: it is for a parser, not a reader.
@@ -1369,8 +1383,23 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_off_notice, launch, parse_args_from, printable_or_blank, version_line, Launch,
+        audit_off_notice, launch, parse_args_from, printable_or_blank, progress_line, version_line,
+        Launch,
     };
+
+    /// The stderr profile the owner reads before/after timings from.
+    #[test]
+    fn progress_lines_carry_elapsed_time() {
+        use std::time::Duration;
+        assert_eq!(
+            progress_line(Duration::from_millis(3240), "Loading"),
+            "[  3.2s] Loading"
+        );
+        assert_eq!(
+            progress_line(Duration::from_secs(61), "Building report"),
+            "[ 61.0s] Building report"
+        );
+    }
 
     #[test]
     fn dump_blanks_binary_provider_data_but_keeps_text() {
