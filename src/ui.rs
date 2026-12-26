@@ -1565,9 +1565,13 @@ impl App {
 // ─────────────────────────────────────────────────────────────────────────
 
 mod paint;
+mod renderer;
 
 #[cfg(test)]
 mod fit_tests;
+
+#[cfg(test)]
+mod window_tests;
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1709,18 +1713,49 @@ fn native_options() -> eframe::NativeOptions {
 /// Every window opens through here, so the console hand-off cannot be
 /// missed by one of them: a Start Menu launch must not leave an empty
 /// console window behind the app (see `console`).
-fn open_window(app: eframe::AppCreator<'static>) -> anyhow::Result<()> {
+///
+/// It tries each renderer in `order` until one opens (#39), and if none
+/// does it says so where the user can see it rather than exiting silently.
+/// `launch` is the seam the tests replace; the live path is [`launch`].
+fn open_window(
+    order: &[renderer::Backend],
+    mut launch: impl FnMut(renderer::Backend, eframe::AppCreator<'static>) -> Result<(), String>,
+    app: impl FnOnce(&eframe::CreationContext<'_>) -> Box<dyn eframe::App> + 'static,
+) -> anyhow::Result<()> {
     crate::console::release_owned_console();
-    eframe::run_native("firebreak", native_options(), app)
-        .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+    // eframe's creator is FnOnce and gone after one `run_native`, but it is
+    // called only once a painter is up, so a failed attempt leaves `app`
+    // here for the next one.
+    let app = std::rc::Rc::new(std::cell::RefCell::new(Some(app)));
+    let mut tried = Vec::new();
+    for &backend in order {
+        let slot = std::rc::Rc::clone(&app);
+        let creator: eframe::AppCreator<'static> = Box::new(move |cc| {
+            let make = slot.borrow_mut().take().ok_or("window already created")?;
+            Ok(make(cc))
+        });
+        match launch(backend, creator) {
+            Ok(()) => return Ok(()),
+            Err(e) => tried.push((backend, e)),
+        }
+    }
+    let message = renderer::failure_message(&tried);
+    renderer::show_failure(&message);
+    Err(anyhow::anyhow!(message))
+}
+
+/// One real attempt: the window, through `backend`.
+fn launch(backend: renderer::Backend, app: eframe::AppCreator<'static>) -> Result<(), String> {
+    eframe::run_native("firebreak", backend.options(native_options()), app)
+        .map_err(|e| e.to_string())
 }
 
 pub fn run_live(db_path: PathBuf) -> anyhow::Result<()> {
-    open_window(Box::new(move |cc| {
+    open_window(renderer::order(), launch, move |cc| {
         cc.egui_ctx.set_pixels_per_point(render_scale());
         t::apply_style(&cc.egui_ctx);
-        Ok(Box::new(App::new_live(db_path, cc.egui_ctx.clone())))
-    }))
+        Box::new(App::new_live(db_path, cc.egui_ctx.clone()))
+    })
 }
 
 pub fn run_preview(
@@ -1729,25 +1764,23 @@ pub fn run_preview(
     unmatched: Vec<UnmatchedRow>,
     listeners: Vec<Listener>,
 ) -> anyhow::Result<()> {
-    open_window(Box::new(move |cc| {
+    open_window(renderer::order(), launch, move |cc| {
         cc.egui_ctx.set_pixels_per_point(render_scale());
         t::apply_style(&cc.egui_ctx);
-        Ok(Box::new(App::new_ready(
-            rows, ctx_info, unmatched, listeners,
-        )))
-    }))
+        Box::new(App::new_ready(rows, ctx_info, unmatched, listeners))
+    })
 }
 
 /// Open a window on a bundle collected elsewhere. Read-only — see
 /// [`App::read_only`] for why that is not merely a nicety.
 pub fn run_review(result: crate::pipeline::AnalysisResult, source: String) -> anyhow::Result<()> {
-    open_window(Box::new(move |cc| {
+    open_window(renderer::order(), launch, move |cc| {
         cc.egui_ctx.set_pixels_per_point(render_scale());
         t::apply_style(&cc.egui_ctx);
         let mut app = App::new_ready(result.rows, result.ctx, result.unmatched, result.listeners);
         app.review_source = Some(source);
-        Ok(Box::new(app))
-    }))
+        Box::new(app)
+    })
 }
 
 // ---- platform apply seam ----

@@ -30,9 +30,11 @@ administrator rights.
   the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
   filters in under half a second.
 - **Not yet verified:** a full collection run on Server, the window on Server
-  Core, and the window on a VM without a GPU. The window needs an OpenGL
-  context. Without one, use the command line (`firebreak report`,
-  `firebreak rules`), which needs no display.
+  Core, and the window on a VM without a GPU. The window renders through
+  Direct3D 12, falling back to WARP (Windows' built-in software renderer)
+  when there is no GPU, and then to OpenGL 2.0. If none of them starts,
+  Firebreak says so instead of exiting silently. The command line
+  (`firebreak report`, `firebreak rules`) needs no display.
 - **Before enabling auditing on a busy server** (a domain controller, a
   management or cluster-orchestration host), weigh the Security log. Connection
   auditing records every allowed and blocked connection. Firebreak raises the
