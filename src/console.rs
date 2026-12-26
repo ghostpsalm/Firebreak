@@ -98,11 +98,22 @@ pub fn for_stream(s: &str, windows: bool, terminal: bool) -> Cow<'_, str> {
     }
 }
 
+/// Whether this is the platform that folds. A test build lets the child
+/// process of `both_sinks_fold_on_a_pipe` claim to be it, so the real sinks
+/// are exercised on a real pipe from either host.
+fn fold_platform() -> bool {
+    #[cfg(test)]
+    if std::env::var_os(tests::SINK_CHILD).is_some() {
+        return true;
+    }
+    cfg!(windows)
+}
+
 /// Human-facing text to stdout. Use through [`outln!`] and [`out!`].
 pub fn out(s: &str) {
     print!(
         "{}",
-        for_stream(s, cfg!(windows), std::io::stdout().is_terminal())
+        for_stream(s, fold_platform(), std::io::stdout().is_terminal())
     );
 }
 
@@ -110,7 +121,7 @@ pub fn out(s: &str) {
 pub fn err(s: &str) {
     eprint!(
         "{}",
-        for_stream(s, cfg!(windows), std::io::stderr().is_terminal())
+        for_stream(s, fold_platform(), std::io::stderr().is_terminal())
     );
 }
 
@@ -139,7 +150,7 @@ macro_rules! errln {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_ascii, for_stream, owns_console, should_fold};
+    use super::{err, fold_ascii, for_stream, out, owns_console, should_fold};
     use std::borrow::Cow;
 
     #[test]
@@ -204,6 +215,50 @@ mod tests {
         assert_eq!(for_stream(s, true, true), s);
         assert_eq!(for_stream(s, false, false), s);
         assert_eq!(for_stream(s, false, true), s);
+    }
+
+    /// Set in the child process `both_sinks_fold_on_a_pipe` starts.
+    pub(super) const SINK_CHILD: &str = "FIREBREAK_TEST_SINK_CHILD";
+
+    /// The child half of `both_sinks_fold_on_a_pipe`: writes through the
+    /// shipped sinks and lets the parent read what reached the pipes. A plain
+    /// test run has no `SINK_CHILD` and this does nothing.
+    #[test]
+    fn sink_child() {
+        if std::env::var_os(SINK_CHILD).is_none() {
+            return;
+        }
+        out("out:— … →\n");
+        err("err:— … →\n");
+    }
+
+    /// The wiring, not just the helper: both sinks, on a handle that is not a
+    /// console, on the folding platform, must write ASCII (#51). Runs the
+    /// real `out`/`err` in a copy of this test binary whose stdout and stderr
+    /// are pipes, since libtest captures in-process output and whether this
+    /// process has a terminal depends on how the tests were started.
+    #[test]
+    fn both_sinks_fold_on_a_pipe() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "console::tests::sink_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SINK_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stdout.contains("out:- ... ->"), "stdout: {stdout}");
+        assert!(stderr.contains("err:- ... ->"), "stderr: {stderr}");
+        for glyph in ["—", "…", "→"] {
+            assert!(!stdout.contains(glyph), "stdout kept {glyph}: {stdout}");
+            assert!(!stderr.contains(glyph), "stderr kept {glyph}: {stderr}");
+        }
     }
 
     /// The modules that print, plus those that build the text they print.
