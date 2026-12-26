@@ -1,0 +1,104 @@
+# The .deb, .rpm and Arch packages, built from the portable binary by
+# scripts/release-build.sh (#45). Run from the repository root with VERSION
+# set, after dist/firebreak-linux-x86_64 exists:
+#
+#   VERSION=0.7.82 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+#
+# Every file the desktop needs is package content, so the package database
+# owns it and removes it; post-install only refreshes caches. The marker at
+# /usr/lib/firebreak/packaged tells the binary that apt, dnf or pacman owns
+# it, so it checks for updates but never replaces itself.
+name: firebreak
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: 1
+section: admin
+priority: optional
+maintainer: ghostpsalm <https://github.com/ghostpsalm/Firebreak>
+vendor: Firebreak
+homepage: https://github.com/ghostpsalm/Firebreak
+license: Proprietary
+description: |
+  On-demand firewall rule-usage auditor.
+  Finds unused and over-broad rules in ufw, firewalld and nftables from the
+  firewall's own packet counters. No service and no driver: it runs, reports
+  and exits.
+
+contents:
+  - src: ./dist/firebreak-linux-x86_64
+    dst: /usr/bin/firebreak
+    file_info:
+      mode: 0755
+  - src: ./packaging/firebreak-launch
+    dst: /usr/libexec/firebreak-launch
+    file_info:
+      mode: 0755
+  - src: ./packaging/firebreak-elevated
+    dst: /usr/libexec/firebreak-elevated
+    file_info:
+      mode: 0755
+  - src: ./packaging/org.firebreak.policy
+    dst: /usr/share/polkit-1/actions/org.firebreak.policy
+    file_info:
+      mode: 0644
+  - src: ./packaging/firebreak.desktop
+    dst: /usr/share/applications/firebreak.desktop
+    file_info:
+      mode: 0644
+  - src: ./assets/icons/firebreak-32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/firebreak.png
+    file_info:
+      mode: 0644
+  - src: ./assets/icons/firebreak-48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/firebreak.png
+    file_info:
+      mode: 0644
+  - src: ./assets/icons/firebreak-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/firebreak.png
+    file_info:
+      mode: 0644
+  - src: ./assets/icons/firebreak-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/firebreak.png
+    file_info:
+      mode: 0644
+  # rpm creates a missing parent directory without owning it, so erase
+  # would leave it behind; deb and Arch record it either way. Declared for
+  # every format so removing the package removes it everywhere.
+  - dst: /usr/lib/firebreak
+    type: dir
+    file_info:
+      mode: 0755
+  # One marker per format: its first line names the manager the binary
+  # tells the user to update through.
+  - src: ./packaging/marker/apt
+    dst: /usr/lib/firebreak/packaged
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ./packaging/marker/dnf
+    dst: /usr/lib/firebreak/packaged
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ./packaging/marker/pacman
+    dst: /usr/lib/firebreak/packaged
+    packager: archlinux
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/postinstall.sh
+  postremove: ./packaging/postremove.sh
+
+# polkit's pkexec is what the desktop entry elevates through; the CLI under
+# sudo works without it, so it is recommended rather than required. Arch has
+# no override here: pacman's equivalent is optdepends, which this config does
+# not claim nfpm writes.
+overrides:
+  deb:
+    recommends:
+      - pkexec
+  rpm:
+    recommends:
+      - polkit

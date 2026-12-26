@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Shipped by Firebreak's package. Gives the desktop launcher's pkexec
+     prompt a readable message instead of the raw command line. -->
+<policyconfig>
+  <vendor>Firebreak</vendor>
+  <vendor_url>https://github.com/ghostpsalm/Firebreak</vendor_url>
+  <icon_name>firebreak</icon_name>
+  <action id="org.firebreak.run">
+    <description>Run Firebreak</description>
+    <message>Firebreak needs administrator rights to read firewall counters</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/firebreak-elevated</annotate>
+  </action>
+</policyconfig>

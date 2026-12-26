@@ -60,7 +60,7 @@ check_unreadable_file_fails() {
     expect fail "$FUNCNAME" ./scripts/release-build.sh --check "$work/junk"
 }
 
-# The full build, with zig, cargo-zigbuild and cargo stubbed: the stub cargo
+# The full build, with zig, cargo-zigbuild, nfpm and cargo stubbed: the stub cargo
 # accepts only a zigbuild at the baseline target and "builds" a binary that
 # needs GLIBC_2.34. The build must stop there, before dist/ and Windows.
 build_refuses_binary_newer_than_baseline() {
@@ -68,6 +68,7 @@ build_refuses_binary_newer_than_baseline() {
     mkdir -p "$work/bin"
     printf '#!/bin/sh\n' >"$work/bin/zig"
     printf '#!/bin/sh\n' >"$work/bin/cargo-zigbuild"
+    printf '#!/bin/sh\n' >"$work/bin/nfpm"
     cat >"$work/bin/cargo" <<EOF
 #!/bin/sh
 [ "\$*" = "zigbuild --release --target x86_64-unknown-linux-gnu.2.31" ] || { echo "stub cargo: unexpected: \$*" >&2; exit 99; }

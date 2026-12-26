@@ -260,7 +260,10 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20 --check-update    report whether a newer release is published.\n\
                      \x20 --update          download, verify and install the newest release.\n\
                      \x20                   The download is checked against the pinned signing\n\
-                     \x20                   key and refused if it does not verify.\n\n\
+                     \x20                   key and refused if it does not verify.\n\
+                     \x20                   Installed from a .deb, .rpm or Arch package, it\n\
+                     \x20                   only reports the release: apt, dnf or pacman owns\n\
+                     \x20                   the binary, so update through it instead.\n\n\
                      TELEMETRY (both platforms, off until you say otherwise):\n\
                      \x20 Firebreak can send one anonymous ping a day so its author knows\n\
                      \x20 which systems to support. It is opt-in: nothing is sent until you\n\
@@ -457,10 +460,31 @@ fn run() -> Result<()> {
 /// lives in `update`, so an unverifiable download is refused here too.
 fn run_update(install: bool) -> Result<()> {
     let release = update::check()?;
+    run_update_with(&release, install, &update::download_and_install)
+}
+
+/// [`run_update`] once the release is known, installing through `download`
+/// — split out so tests can drive it without the network.
+fn run_update_with(
+    release: &update::Release,
+    install: bool,
+    download: &dyn Fn() -> Result<update::Installed>,
+) -> Result<()> {
     outln!("Running: {}", release.current);
     outln!("Latest:  {}", release.latest);
     if !release.newer {
         outln!("Already up to date.");
+        return Ok(());
+    }
+    // A package-managed binary still checks, but the update goes through the
+    // package manager: replacing a file it owns desyncs its database (#45).
+    #[cfg(target_os = "linux")]
+    if let Some(m) = update::package_manager() {
+        outln!("A newer release is available.");
+        if install {
+            bail!("{}", m.instruction(&release.latest));
+        }
+        outln!("{}", m.instruction(&release.latest));
         return Ok(());
     }
     if !install {
@@ -468,18 +492,20 @@ fn run_update(install: bool) -> Result<()> {
         return Ok(());
     }
     outln!("Downloading and verifying {}…", update::ASSET);
-    let path = update::download_and_install()?;
+    let done = download()?;
     outln!(
         "Installed {} at {}. The previous binary is alongside it as {}.old.",
         release.latest,
-        path.display(),
+        done.exe.display(),
         update::ASSET
     );
     #[cfg(target_os = "linux")]
-    outln!(
-        "The desktop entry now points at the new binary ({}).",
-        desktop::DESKTOP_FILE
-    );
+    if done.desktop_refreshed {
+        outln!(
+            "The desktop entry now points at the new binary ({}).",
+            desktop::DESKTOP_FILE
+        );
+    }
     Ok(())
 }
 
@@ -1841,5 +1867,341 @@ mod tests {
             .join(" ");
         assert!(body.contains("Firebreak supports ufw, firewalld and raw nftables"));
         assert!(!body.contains("not wired up"));
+    }
+
+    /// The packaged install (#45), from the CLI's side: `--install-desktop`,
+    /// `--uninstall-desktop` and `--update` against the files a .deb, .rpm
+    /// or Arch package ships.
+    #[cfg(target_os = "linux")]
+    mod packaged_install {
+        use crate::desktop::{
+            desktop_entry, install_under, launcher_script, ownership_under, under, uninstall_under,
+            Ownership, DESKTOP_FILE, ICON_FILE, LAUNCHER, PACKAGE_MARKER, SELF_INSTALLED,
+        };
+        use crate::update::{package_manager_for, Manager, PACKAGED_EXE};
+        use std::path::{Path, PathBuf};
+
+        /// A scratch root holding a fake binary to point the launcher at.
+        fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+            let root =
+                std::env::temp_dir().join(format!("fb-desktop-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let exe = under(&root, "/usr/local/bin/firebreak");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"binary").unwrap();
+            (root, exe)
+        }
+
+        fn put(root: &Path, path: &str, body: &str) {
+            let p = under(root, path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+
+        fn read(root: &Path, path: &str) -> String {
+            std::fs::read_to_string(under(root, path)).unwrap()
+        }
+
+        /// Nothing there, or our own launcher: written, and rewritten to
+        /// follow the binary.
+        #[test]
+        fn install_writes_a_fresh_entry_and_rewrites_its_own() {
+            let (root, exe) = scratch("own");
+            assert_eq!(ownership_under(&root), Ownership::Absent);
+            install_under(&root, &exe).unwrap();
+            assert_eq!(ownership_under(&root), Ownership::SelfInstalled);
+            assert_eq!(read(&root, DESKTOP_FILE), desktop_entry());
+            assert!(under(&root, ICON_FILE).exists());
+
+            let moved = under(&root, "/opt/fb/firebreak");
+            std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            std::fs::write(&moved, b"binary").unwrap();
+            install_under(&root, &moved).unwrap();
+            assert!(read(&root, LAUNCHER).contains(&format!("EXE={}\n", moved.display())));
+
+            uninstall_under(&root).unwrap();
+            for path in [DESKTOP_FILE, ICON_FILE, LAUNCHER] {
+                assert!(!under(&root, path).exists(), "{path} left behind");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// The defect from #45's real-host test (C5): a portable copy
+        /// rewrote the package's launcher, pointing the packaged menu entry
+        /// at itself and losing the polkit message. With the marker present
+        /// nothing changes.
+        #[test]
+        fn a_package_owned_entry_is_never_written_or_removed() {
+            let (root, exe) = scratch("pkg");
+            let launcher = include_str!("../packaging/firebreak-launch");
+            put(&root, PACKAGE_MARKER, "apt\n");
+            put(&root, LAUNCHER, launcher);
+            put(&root, DESKTOP_FILE, &desktop_entry());
+            assert_eq!(ownership_under(&root), Ownership::Package);
+
+            let msg = install_under(&root, &exe).unwrap();
+            assert!(msg.contains("apt manages it"), "{msg}");
+            assert_eq!(read(&root, LAUNCHER), launcher);
+            assert!(!under(&root, ICON_FILE).exists());
+
+            let err = uninstall_under(&root).unwrap_err().to_string();
+            assert!(err.contains("sudo apt remove firebreak"), "{err}");
+            assert_eq!(read(&root, LAUNCHER), launcher);
+            assert_eq!(read(&root, DESKTOP_FILE), desktop_entry());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// A launcher someone else wrote is neither overwritten nor deleted.
+        #[test]
+        fn a_foreign_launcher_is_left_alone() {
+            let (root, exe) = scratch("foreign");
+            put(&root, LAUNCHER, "#!/bin/sh\nexec something-else\n");
+            assert_eq!(ownership_under(&root), Ownership::Foreign);
+            assert!(install_under(&root, &exe).is_err());
+            assert!(uninstall_under(&root).is_err());
+            assert_eq!(read(&root, LAUNCHER), "#!/bin/sh\nexec something-else\n");
+
+            // a desktop file alone counts only if it is exactly ours
+            let (root2, _) = scratch("foreign-entry");
+            put(&root2, DESKTOP_FILE, "[Desktop Entry]\nName=Other\n");
+            assert_eq!(ownership_under(&root2), Ownership::Foreign);
+            put(&root2, DESKTOP_FILE, &desktop_entry());
+            assert_eq!(ownership_under(&root2), Ownership::SelfInstalled);
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&root2);
+        }
+
+        /// The packaged desktop file is a file the package database owns,
+        /// but it must be the entry `--install-desktop` writes, or the two
+        /// installs would launch differently.
+        #[test]
+        fn the_packaged_entry_is_the_one_install_desktop_writes() {
+            assert_eq!(
+                include_str!("../packaging/firebreak.desktop"),
+                desktop_entry()
+            );
+            let nfpm = include_str!("../packaging/nfpm.yaml");
+            assert!(nfpm.contains(&format!(
+                "src: ./packaging/firebreak.desktop\n    dst: {DESKTOP_FILE}\n"
+            )));
+        }
+
+        /// The package's launcher must not read as one `--install-desktop`
+        /// wrote, or a portable copy would treat it as its own to rewrite.
+        #[test]
+        fn the_packaged_launcher_does_not_claim_to_be_self_installed() {
+            let launcher = include_str!("../packaging/firebreak-launch");
+            assert!(launcher_script("/usr/local/bin/firebreak").contains(SELF_INSTALLED));
+            assert!(!launcher.contains(SELF_INSTALLED));
+        }
+
+        /// The polkit action is what turns the prompt from a raw command
+        /// line into a sentence (#45, C1). It only applies when pkexec runs
+        /// exactly the annotated path, so the entry's `Exec`, the launcher
+        /// the package installs there, the helper and the policy all have
+        /// to agree.
+        #[test]
+        fn the_desktop_entry_elevates_through_the_policys_helper() {
+            let nfpm = include_str!("../packaging/nfpm.yaml");
+            let policy = include_str!("../packaging/org.firebreak.policy");
+            let launcher = include_str!("../packaging/firebreak-launch");
+            let elevated = include_str!("../packaging/firebreak-elevated");
+            let helper = "/usr/libexec/firebreak-elevated";
+            assert!(desktop_entry().contains(&format!("Exec={LAUNCHER}\n")));
+            assert!(nfpm.contains(&format!(
+                "src: ./packaging/firebreak-launch\n    dst: {LAUNCHER}\n"
+            )));
+            assert!(nfpm.contains(&format!(
+                "src: ./packaging/firebreak-elevated\n    dst: {helper}\n"
+            )));
+            assert!(nfpm.contains(
+                "src: ./packaging/org.firebreak.policy\n    \
+                 dst: /usr/share/polkit-1/actions/org.firebreak.policy\n"
+            ));
+            assert!(policy.contains(&format!(
+                "<annotate key=\"org.freedesktop.policykit.exec.path\">{helper}</annotate>"
+            )));
+            assert!(policy.contains(
+                "<message>Firebreak needs administrator rights to read firewall counters</message>"
+            ));
+            assert!(launcher.contains(&format!("exec pkexec {helper}")));
+            assert!(elevated.contains(&format!("exec {PACKAGED_EXE} \"$@\"")));
+            for var in [
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "XAUTHORITY",
+            ] {
+                assert!(launcher.contains(&format!("\"${{{var}-}}\"")), "{var}");
+                assert!(elevated.contains(var), "{var}");
+            }
+        }
+
+        /// Menus pick the size they draw at, so the package ships 32, 48,
+        /// 128 and 256 rather than letting them scale one (#45, C1); the
+        /// 256 is the icon `--install-desktop` writes, at the same path.
+        #[test]
+        fn the_package_ships_every_icon_size() {
+            let nfpm = include_str!("../packaging/nfpm.yaml");
+            let width = |png: &[u8]| u32::from_be_bytes(png[16..20].try_into().unwrap());
+            for (size, png) in [
+                (32, &include_bytes!("../assets/icons/firebreak-32.png")[..]),
+                (48, &include_bytes!("../assets/icons/firebreak-48.png")[..]),
+                (
+                    128,
+                    &include_bytes!("../assets/icons/firebreak-128.png")[..],
+                ),
+                (
+                    256,
+                    &include_bytes!("../assets/icons/firebreak-256.png")[..],
+                ),
+            ] {
+                assert_eq!(width(png), size, "firebreak-{size}.png");
+                assert!(nfpm.contains(&format!(
+                    "src: ./assets/icons/firebreak-{size}.png\n    dst: \
+                     /usr/share/icons/hicolor/{size}x{size}/apps/firebreak.png\n"
+                )));
+            }
+            assert!(nfpm.contains(&format!(
+                "src: ./assets/icons/firebreak-256.png\n    dst: {ICON_FILE}\n"
+            )));
+            assert_eq!(
+                crate::ui::APP_ICON_PNG,
+                include_bytes!("../assets/icons/firebreak-256.png")
+            );
+        }
+
+        /// A packaged binary checks but never swaps itself; a portable copy
+        /// on the same host — the marker is host-wide — still self-updates
+        /// (#45, C5).
+        #[test]
+        fn only_the_packaged_binary_defers_to_its_package_manager() {
+            let packaged = Some(Path::new(PACKAGED_EXE));
+            assert_eq!(
+                package_manager_for(Some("apt\n"), packaged),
+                Some(Manager::Apt)
+            );
+            assert_eq!(
+                package_manager_for(Some("dnf"), packaged),
+                Some(Manager::Dnf)
+            );
+            assert_eq!(
+                package_manager_for(Some("pacman\n"), packaged),
+                Some(Manager::Pacman)
+            );
+            assert_eq!(package_manager_for(None, packaged), None, "no marker");
+            assert_eq!(package_manager_for(None, None), None, "no marker");
+            for portable in ["/usr/local/bin/firebreak", "/tmp/fb-portable"] {
+                assert_eq!(
+                    package_manager_for(Some("apt\n"), Some(Path::new(portable))),
+                    None,
+                    "{portable} is not the package's binary"
+                );
+            }
+        }
+
+        /// The marker's presence is what says a package owns the binary, so
+        /// a marker that cannot be read or names no known manager still
+        /// stops the swap — as it already makes the desktop entry the
+        /// package's — and so does a binary path that cannot be resolved.
+        #[test]
+        fn doubt_about_a_marker_or_the_binary_resolves_to_packaged() {
+            let packaged = Some(Path::new(PACKAGED_EXE));
+            for text in ["", "\n", "zypper\n", "APT", "apt-get"] {
+                assert_eq!(
+                    package_manager_for(Some(text), packaged),
+                    Some(Manager::Unknown),
+                    "{text:?}"
+                );
+            }
+            assert_eq!(package_manager_for(Some("apt\n"), None), Some(Manager::Apt));
+            assert!(Manager::Unknown.instruction("1.2.3").contains("1.2.3"));
+        }
+
+        /// An unreadable marker is still a marker, to the desktop entry and
+        /// the updater alike; a missing one is no marker.
+        #[test]
+        fn an_unreadable_marker_still_counts() {
+            use crate::desktop::marker_under;
+            let (root, _) = scratch("marker");
+            assert_eq!(marker_under(&root), None);
+            // A directory in its place: it exists, and cannot be read.
+            std::fs::create_dir_all(under(&root, PACKAGE_MARKER)).unwrap();
+            assert_eq!(marker_under(&root).as_deref(), Some(""));
+            assert_eq!(ownership_under(&root), Ownership::Package);
+            assert_eq!(
+                package_manager_for(
+                    marker_under(&root).as_deref(),
+                    Some(Path::new(PACKAGED_EXE))
+                ),
+                Some(Manager::Unknown)
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// apt or dnf upgrading the package under an open window leaves
+        /// /proc/self/exe reading "/usr/bin/firebreak (deleted)"; that is
+        /// still the packaged binary.
+        #[test]
+        fn a_binary_replaced_under_the_running_process_is_still_the_packaged_one() {
+            use crate::update::running_exe;
+            assert_eq!(
+                running_exe(PathBuf::from(format!("{PACKAGED_EXE} (deleted)"))),
+                PathBuf::from(PACKAGED_EXE)
+            );
+            let (root, exe) = scratch("deleted");
+            assert_eq!(running_exe(exe.clone()), exe.canonicalize().unwrap());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        /// `--update` on a packaged install reports the release and the
+        /// package manager's command, and never reaches the installer;
+        /// `--check-update` says the same and succeeds; a portable copy
+        /// still installs (#45, C5).
+        #[test]
+        fn a_packaged_update_refuses_without_installing() {
+            use crate::update::{Release, TEST_PACKAGED};
+            use std::cell::Cell;
+            let release = Release {
+                latest: "9.9.9".into(),
+                current: "0.0.1".into(),
+                newer: true,
+            };
+            let installed = Cell::new(false);
+            let download = || -> anyhow::Result<crate::update::Installed> {
+                installed.set(true);
+                Err(anyhow::anyhow!("the installer ran"))
+            };
+
+            TEST_PACKAGED.with(|c| c.set(Some(Some(Manager::Apt))));
+            let err = crate::run_update_with(&release, true, &download).unwrap_err();
+            assert!(err.to_string().contains("apt owns it"), "{err:#}");
+            assert!(err.to_string().contains("9.9.9"), "{err:#}");
+            assert!(!installed.get(), "--update replaced a package's binary");
+            crate::run_update_with(&release, false, &download).unwrap();
+            assert!(!installed.get());
+
+            TEST_PACKAGED.with(|c| c.set(Some(None)));
+            let err = crate::run_update_with(&release, true, &download).unwrap_err();
+            assert!(installed.get(), "a portable copy did not update: {err:#}");
+            TEST_PACKAGED.with(|c| c.set(None));
+        }
+
+        /// The instruction names the file `scripts/release-build.sh` writes,
+        /// so the command it prints can be pasted after downloading that
+        /// asset.
+        #[test]
+        fn the_instruction_names_the_released_package_file() {
+            let script = include_str!("../scripts/release-build.sh");
+            for m in [Manager::Apt, Manager::Dnf, Manager::Pacman] {
+                let cmd = m.install_command("${VERSION}");
+                let file = cmd.rsplit(['/', ' ']).next().unwrap();
+                assert!(
+                    script.contains(file),
+                    "{file} is not what the release build writes"
+                );
+                assert!(m.instruction("1.2.3").contains(m.name()));
+            }
+        }
     }
 }

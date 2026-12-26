@@ -56,6 +56,149 @@ pub struct Release {
     pub newer: bool,
 }
 
+/// Where the .deb, .rpm and Arch packages put the binary. Only a binary at
+/// exactly this path is the package's; a portable copy elsewhere on the same
+/// host still updates itself.
+#[cfg(target_os = "linux")]
+pub const PACKAGED_EXE: &str = "/usr/bin/firebreak";
+
+/// The package manager that owns this install, read from the marker the
+/// packages ship (`desktop::PACKAGE_MARKER`). A package-managed binary must
+/// not replace itself: swapping a dpkg- or rpm-owned file desyncs the
+/// package database (`dpkg -V` flags it) and the next package upgrade
+/// overwrites the update anyway (#45).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manager {
+    Apt,
+    Dnf,
+    Pacman,
+    /// A marker is present but does not name a manager this build knows,
+    /// or cannot be read. Still a package install: the marker's presence is
+    /// what says the package database owns the binary.
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+impl Manager {
+    /// The marker's first line names the manager. Anything else is not a
+    /// marker this build understands, so it is not treated as one.
+    pub fn from_marker(text: &str) -> Option<Self> {
+        match text.lines().next().map(str::trim) {
+            Some("apt") => Some(Self::Apt),
+            Some("dnf") => Some(Self::Dnf),
+            Some("pacman") => Some(Self::Pacman),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Apt => "apt",
+            Self::Dnf => "dnf",
+            Self::Pacman => "pacman",
+            Self::Unknown => "the package manager",
+        }
+    }
+
+    /// How to install release `version`'s package. There is no apt or dnf
+    /// repository, so the package comes from the Releases page; the file
+    /// names are the ones `scripts/release-build.sh` writes.
+    pub fn install_command(self, version: &str) -> String {
+        match self {
+            Self::Apt => format!("sudo apt install ./firebreak_{version}_amd64.deb"),
+            Self::Dnf => format!("sudo dnf install ./firebreak-{version}-1.x86_64.rpm"),
+            Self::Pacman => format!("sudo pacman -U firebreak-{version}-1-x86_64.pkg.tar.zst"),
+            Self::Unknown => format!("your package manager, on the {version} package"),
+        }
+    }
+
+    pub fn remove_command(self) -> &'static str {
+        match self {
+            Self::Apt => "sudo apt remove firebreak",
+            Self::Dnf => "sudo dnf remove firebreak",
+            Self::Pacman => "sudo pacman -R firebreak",
+            Self::Unknown => "remove the firebreak package with your package manager",
+        }
+    }
+
+    /// What to do instead of updating in place.
+    pub fn instruction(self, version: &str) -> String {
+        if self == Self::Unknown {
+            return format!(
+                "Firebreak was installed from a package, so the package manager owns it and \
+                 it is not replaced in place. Download the {version} package from the \
+                 Releases page and install it with your package manager."
+            );
+        }
+        format!(
+            "Firebreak was installed from a package, so {} owns it and it is not replaced \
+             in place. Download the {version} package from the Releases page and install it \
+             with `{}`.",
+            self.name(),
+            self.install_command(version)
+        )
+    }
+}
+
+/// Which manager owns `exe`, given the marker's contents. Both have to
+/// agree: the marker says a package is installed on this host, and only
+/// the binary at [`PACKAGED_EXE`] is that package's.
+///
+/// Every doubt resolves to "packaged", because the cost is asymmetric: a
+/// portable copy told to update by hand loses a convenience, a package's
+/// binary swapped in place desyncs its database. So a marker that names no
+/// known manager is [`Manager::Unknown`], not absent, and an `exe` that
+/// could not be resolved (`None`) is not proof of a portable copy.
+#[cfg(target_os = "linux")]
+pub fn package_manager_for(marker: Option<&str>, exe: Option<&Path>) -> Option<Manager> {
+    let marker = marker?;
+    if exe.is_some_and(|exe| exe != Path::new(PACKAGED_EXE)) {
+        return None;
+    }
+    Some(Manager::from_marker(marker).unwrap_or(Manager::Unknown))
+}
+
+/// The running binary's path, as [`package_manager_for`] compares it.
+/// `/proc/self/exe` names a binary the package manager has since replaced
+/// as `/usr/bin/firebreak (deleted)`, which does not canonicalize — an
+/// upgrade while the window is open must not turn the packaged binary into
+/// an unrecognised one that may update itself.
+#[cfg(target_os = "linux")]
+pub fn running_exe(raw: PathBuf) -> PathBuf {
+    if let Ok(path) = raw.canonicalize() {
+        return path;
+    }
+    match raw.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => raw,
+    }
+}
+
+// Tests set this to stand in for the host's marker and binary path, so the
+// callers' refusals can be exercised without installing a package.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub static TEST_PACKAGED: std::cell::Cell<Option<Option<Manager>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`package_manager_for`] for the running binary. Read once: neither the
+/// marker nor the binary's path changes under a running process.
+#[cfg(target_os = "linux")]
+pub fn package_manager() -> Option<Manager> {
+    #[cfg(test)]
+    if let Some(packaged) = TEST_PACKAGED.with(|c| c.get()) {
+        return packaged;
+    }
+    static CACHE: std::sync::OnceLock<Option<Manager>> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let marker = crate::desktop::marker_under(Path::new("/"));
+        let exe = std::env::current_exe().ok().map(running_exe);
+        package_manager_for(marker.as_deref(), exe.as_deref())
+    })
+}
+
 /// Ask GitHub for the latest release tag and compare it to the running build.
 pub fn check() -> Result<Release> {
     let tag = latest_tag()?;
@@ -139,7 +282,7 @@ fn latest_tag_subprocess(api: &str) -> Result<String> {
 /// The download is verified against the pinned minisign key *before* it is
 /// written into place and later run elevated — an unverifiable or
 /// signature-mismatched artifact is refused (fail closed).
-pub fn download_and_install() -> Result<PathBuf> {
+pub fn download_and_install() -> Result<Installed> {
     download_and_install_with(&|_| {})
 }
 
@@ -161,8 +304,30 @@ impl Progress {
     }
 }
 
+/// What an update put in place.
+pub struct Installed {
+    /// The path to relaunch.
+    pub exe: PathBuf,
+    /// Whether the desktop launcher was rewritten to point at it.
+    #[cfg(target_os = "linux")]
+    pub desktop_refreshed: bool,
+}
+
 /// As [`download_and_install`], reporting download progress as it goes.
-pub fn download_and_install_with(progress: &(dyn Fn(Progress) + Sync)) -> Result<PathBuf> {
+pub fn download_and_install_with(progress: &(dyn Fn(Progress) + Sync)) -> Result<Installed> {
+    // The callers already say so before offering an install; this is the
+    // backstop, ahead of the download, so nothing is fetched to be refused.
+    #[cfg(target_os = "linux")]
+    if let Some(m) = package_manager() {
+        return Err(anyhow!(
+            "Firebreak was installed from a package, so {} owns it and it is not replaced \
+             in place. Install the newer release's package from the Releases page with {} \
+             instead.",
+            m.name(),
+            m.name()
+        ));
+    }
+
     let exe = std::env::current_exe().context("locating the running exe")?;
     let dir = exe
         .parent()
@@ -208,12 +373,18 @@ pub fn download_and_install_with(progress: &(dyn Fn(Progress) + Sync)) -> Result
     // running image to `.old`, so /proc/self/exe now names a file the next
     // run deletes. Best effort — a read-only /usr is a reason to skip the
     // launcher, never a reason to fail an update that already succeeded.
+    // Only an entry `--install-desktop` wrote is touched (`desktop::refresh`).
     #[cfg(target_os = "linux")]
-    if let Err(e) = crate::desktop::install_at(&exe) {
+    let desktop_refreshed = crate::desktop::refresh(&exe).unwrap_or_else(|e| {
         errln!("update installed; the desktop entry was not refreshed: {e:#}");
-    }
+        false
+    });
 
-    Ok(exe)
+    Ok(Installed {
+        exe,
+        #[cfg(target_os = "linux")]
+        desktop_refreshed,
+    })
 }
 
 /// Verify `bytes` against the pinned minisign public key using the detached
@@ -341,6 +512,12 @@ fn fetch_to(url: &str, dest: &Path) -> Result<Vec<u8>> {
 fn fetch_with_progress(url: &str, progress: &(dyn Fn(Progress) + Sync)) -> Result<Vec<u8>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    // A unit test that gets this far must not download a release and swap
+    // it over the test binary.
+    if cfg!(test) {
+        return Err(anyhow!("unit tests do not download updates"));
+    }
 
     let total = content_length(url);
     progress(Progress { received: 0, total });
@@ -497,6 +674,60 @@ mod tests {
             Some(1.0),
             "a server under-reporting its own length must not push the bar past its end"
         );
+    }
+
+    /// The updater rewrites only an entry `--install-desktop` wrote: not a
+    /// package's — rewriting that from a portable copy pointed the packaged
+    /// menu entry at the copy (#45, C5) — and it creates none where there
+    /// was none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_refreshes_only_a_self_installed_entry() {
+        use crate::desktop::{install_under, refresh_under, under, LAUNCHER, PACKAGE_MARKER};
+        let root = std::env::temp_dir().join(format!("fb-update-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = under(&root, "/usr/local/bin/firebreak");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"binary").unwrap();
+
+        assert!(
+            !refresh_under(&root, &exe).unwrap(),
+            "no entry, none created"
+        );
+        assert!(!under(&root, LAUNCHER).exists());
+
+        install_under(&root, &exe).unwrap();
+        assert!(refresh_under(&root, &exe).unwrap());
+
+        let launcher = include_str!("../packaging/firebreak-launch");
+        std::fs::create_dir_all(under(&root, PACKAGE_MARKER).parent().unwrap()).unwrap();
+        std::fs::write(under(&root, PACKAGE_MARKER), "dnf\n").unwrap();
+        std::fs::write(under(&root, LAUNCHER), launcher).unwrap();
+        assert!(!refresh_under(&root, &exe).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(under(&root, LAUNCHER)).unwrap(),
+            launcher
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The backstop behind every caller, the GUI's Install included:
+    /// a packaged binary is refused before anything is downloaded.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_packaged_install_is_refused_before_downloading() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        TEST_PACKAGED.with(|c| c.set(Some(Some(Manager::Dnf))));
+        let started = AtomicBool::new(false);
+        let result = download_and_install_with(&|_| started.store(true, Ordering::SeqCst));
+        TEST_PACKAGED.with(|c| c.set(None));
+        let err = result.err().expect("a packaged binary was replaced");
+        assert!(
+            err.to_string()
+                .contains("installed from a package, so dnf owns it"),
+            "{err:#}"
+        );
+        assert!(!started.load(Ordering::SeqCst), "the download began");
     }
 
     #[test]

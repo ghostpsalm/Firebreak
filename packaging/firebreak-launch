@@ -1,0 +1,12 @@
+#!/bin/sh
+# Shipped by Firebreak's package, which owns this file. Starts Firebreak with
+# the privilege it requires through the polkit action org.firebreak.run, so
+# the prompt shows Firebreak's own message rather than this command line.
+set -eu
+if [ "$(id -u)" = 0 ]; then
+    exec /usr/bin/firebreak "$@"
+fi
+# pkexec drops the environment; the four values a window needs to find the
+# session travel as arguments and firebreak-elevated exports them again.
+exec pkexec /usr/libexec/firebreak-elevated \
+    "${DISPLAY-}" "${WAYLAND_DISPLAY-}" "${XDG_RUNTIME_DIR-}" "${XAUTHORITY-}" "$@"

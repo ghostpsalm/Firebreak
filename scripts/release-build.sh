@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Builds both release binaries into dist/ — the only path a published asset
-# should come from (#41).
+# Builds both release binaries, and the Linux packages made from the first,
+# into dist/ — the only path a published asset should come from (#41, #45).
 #
-#   ./scripts/release-build.sh               build dist/firebreak-linux-x86_64
-#                                            and dist/firebreak.exe
+#   ./scripts/release-build.sh               build dist/firebreak-linux-x86_64,
+#                                            dist/firebreak.exe and the .deb,
+#                                            .rpm and Arch packages
 #   ./scripts/release-build.sh --check FILE  only run the glibc check on FILE
 #
 # v0.7.82's Linux asset was linked on a workstation with glibc 2.43, so it
@@ -64,6 +65,7 @@ command -v cargo >/dev/null 2>&1 || missing+=("cargo (Rust toolchain — https:/
 command -v zig >/dev/null 2>&1 || missing+=("zig")
 command -v cargo-zigbuild >/dev/null 2>&1 || missing+=("cargo-zigbuild")
 command -v objdump >/dev/null 2>&1 || missing+=("objdump (binutils)")
+command -v nfpm >/dev/null 2>&1 || missing+=("nfpm")
 command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 || missing+=("x86_64-w64-mingw32-gcc (mingw-w64)")
 if command -v rustc >/dev/null 2>&1; then
     [[ -d "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu" ]] ||
@@ -72,7 +74,7 @@ fi
 if (( ${#missing[@]} )); then
     echo "!! the release build cannot run — missing:" >&2
     printf '!!   - %s\n' "${missing[@]}" >&2
-    echo "!! zig and cargo-zigbuild: nix shell nixpkgs#cargo-zigbuild nixpkgs#zig" >&2
+    echo "!! zig, cargo-zigbuild and nfpm: nix shell nixpkgs#cargo-zigbuild nixpkgs#zig nixpkgs#nfpm" >&2
     exit 1
 fi
 
@@ -96,7 +98,24 @@ fi
 cargo build --release --target x86_64-pc-windows-gnu
 cp "$target/x86_64-pc-windows-gnu/release/firebreak.exe" dist/firebreak.exe
 
+echo "== packages =="
+# The same bytes as the portable asset, so a packaged install runs exactly
+# what was checked above. The file names are the ones the binary's
+# package-managed update message tells users to install (src/update.rs).
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+[[ -n "$VERSION" ]] || { echo "!! cannot read the version from Cargo.toml" >&2; exit 1; }
+export VERSION
+packages=(
+    "deb:dist/firebreak_${VERSION}_amd64.deb"
+    "rpm:dist/firebreak-${VERSION}-1.x86_64.rpm"
+    "archlinux:dist/firebreak-${VERSION}-1-x86_64.pkg.tar.zst"
+)
+for entry in "${packages[@]}"; do
+    nfpm package -f packaging/nfpm.yaml -p "${entry%%:*}" -t "${entry#*:}"
+done
+
 echo "== built =="
-sha256sum dist/firebreak-linux-x86_64 dist/firebreak.exe
-echo "Not done here, and the owner's: sign both (.minisig), publish them, and"
+sha256sum dist/firebreak-linux-x86_64 dist/firebreak.exe "${packages[@]#*:}"
+echo "Not done here, and the owner's: sign both binaries (.minisig), publish them"
+echo "with the three packages, and"
 echo "run install/winget/refresh.sh against the published firebreak.exe."

@@ -77,12 +77,14 @@ Cross from Linux: `cargo build --release --target x86_64-pc-windows-gnu`
 (needs `mingw64-gcc` and the rustup target). `cargo test` runs on either.
 
 Release binaries come from `./scripts/release-build.sh`, which writes
-`dist/firebreak-linux-x86_64` and `dist/firebreak.exe`. It links the Linux
+`dist/firebreak-linux-x86_64` and `dist/firebreak.exe`, then packages the
+Linux binary as a `.deb`, `.rpm` and Arch `.pkg.tar.zst` with nfpm
+(`packaging/nfpm.yaml`). It links the Linux
 binary with `cargo zigbuild` against a **glibc 2.31 baseline** and refuses
 the build if the result asks for any newer `GLIBC_` symbol version. The
 binary therefore runs on Ubuntu 20.04+, Debian 11+ and RHEL 9+, but not on
-RHEL 8 (glibc 2.28). It needs `zig` and `cargo-zigbuild`
-(`nix shell nixpkgs#cargo-zigbuild nixpkgs#zig`) as well as the toolchain
+RHEL 8 (glibc 2.28). It needs `zig`, `cargo-zigbuild` and `nfpm`
+(`nix shell nixpkgs#cargo-zigbuild nixpkgs#zig nixpkgs#nfpm`) as well as the toolchain
 above. `./scripts/release-build.sh --check FILE` runs the same glibc check on
 any binary. Signing and publishing are separate, manual steps.
 
