@@ -2814,6 +2814,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     let cb_resp = if synthetic {
         None
     } else {
+        // a review window shows the source host's state but cannot stage
+        // against it, so the box is greyed rather than looking clickable
+        let interactive = !app.read_only();
         draw_checkbox(
             ui.painter(),
             cb_rect,
@@ -2821,10 +2824,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             pending,
             r.target_enabled,
             partial,
+            interactive,
         );
-        // a review window shows the source host's state but cannot stage
-        // against it
-        (!app.read_only()).then(|| {
+        interactive.then(|| {
             ui.interact(
                 cb_rect.expand(3.0),
                 ui.id().with(("cb", ri)),
@@ -3308,6 +3310,8 @@ enum CbMark {
 
 /// `partial` = the rule stays enabled but its profile scope was narrowed —
 /// drawn as an indeterminate dash, the standard tri-state affordance.
+/// `interactive` false greys the box: it still shows the state, but does not
+/// look like a control that will act on a click.
 fn draw_checkbox(
     p: &egui::Painter,
     rect: Rect,
@@ -3315,8 +3319,18 @@ fn draw_checkbox(
     pending: bool,
     target: bool,
     partial: bool,
+    interactive: bool,
 ) {
-    let (border, fill, mark, mark_col) = if partial {
+    let (border, fill, mark, mark_col) = if !interactive {
+        let mark = if partial {
+            CbMark::Dash
+        } else if target {
+            CbMark::Check
+        } else {
+            CbMark::None
+        };
+        (t::DISABLED(), t::TABLE_BG(), mark, t::DISABLED())
+    } else if partial {
         (t::ACCENT(), t::TABLE_BG(), CbMark::Dash, t::ACCENT())
     } else if pending {
         if target {
