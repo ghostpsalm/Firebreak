@@ -217,26 +217,21 @@ impl WindowsStance {
     }
 }
 
-/// Read the host's per-profile default inbound action.
-#[cfg(windows)]
-pub fn read_windows() -> Option<WindowsStance> {
-    // Properties are selected by name, so this does not depend on the
-    // display language the way parsing `netsh` output would.
-    let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$out = Get-NetFirewallProfile | ForEach-Object {
+/// Script fragment: each profile's on/off state and default inbound action,
+/// into `$profileList`. Read as part of
+/// [`crate::firewall_rules::host_snapshot`], which shares the NetSecurity
+/// module load with the rule enumeration rather than paying for it twice.
+/// Properties are selected by name, so this does not depend on the display
+/// language the way parsing `netsh` output would.
+pub const PROFILES_PS: &str = r#"
+$profileList = @(foreach ($f in Get-NetFirewallProfile) {
     [pscustomobject]@{
-        Name = [string]$_.Name
-        Enabled = [string]$_.Enabled
-        Inbound = [string]$_.DefaultInboundAction
+        Name = [string]$f.Name
+        Enabled = [string]$f.Enabled
+        Inbound = [string]$f.DefaultInboundAction
     }
-}
-ConvertTo-Json -InputObject @($out) -Compress
+})
 "#;
-    let json = crate::firewall_rules::run_powershell(script).ok()?;
-    let profiles: Vec<ProfileStance> = serde_json::from_str(json.trim()).ok()?;
-    interpret_windows(&profiles)
-}
 
 /// Turn what Windows reported into a verdict per profile.
 ///

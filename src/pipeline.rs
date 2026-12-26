@@ -490,8 +490,19 @@ fn wfp_pseudo_rules() -> Vec<crate::model::RuleInfo> {
 /// firewall switched off entirely. One row each, carrying the profiles it
 /// applies to, so the table says which network the gap is on.
 #[cfg(windows)]
-fn default_inbound() -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
-    let Some(stance) = crate::default_policy::read_windows() else {
+fn default_inbound(
+    snap: Option<&firewall_rules::HostSnapshot>,
+) -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
+    default_inbound_from(snap.and_then(|s| s.stances.as_deref()))
+}
+
+/// [`default_inbound`] from the profiles the snapshot read. None — the read
+/// failed — is an unknown stance with no rows, never an assumed block.
+#[cfg(any(windows, test))]
+fn default_inbound_from(
+    profiles: Option<&[crate::default_policy::ProfileStance]>,
+) -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
+    let Some(stance) = profiles.and_then(crate::default_policy::interpret_windows) else {
         return (None, Vec::new());
     };
     let detail = stance.detail();
@@ -524,7 +535,9 @@ fn default_inbound() -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
 }
 
 #[cfg(not(windows))]
-fn default_inbound() -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
+fn default_inbound(
+    _snap: Option<&firewall_rules::HostSnapshot>,
+) -> (Option<ui::DefaultInbound>, Vec<ui::RuleRow>) {
     (None, Vec::new())
 }
 
@@ -622,11 +635,16 @@ pub fn quick_cached_result(db_path: &Path) -> Option<AnalysisResult> {
     let rules = firewall_rules::load_rules_cache()?;
     let store = Store::open(db_path).ok()?;
     let all_usage = store.all_usage().ok()?;
-    let listener_list = listeners::enumerate_listeners().unwrap_or_default();
+    // sockets and profiles in one PowerShell process, without the rules
+    let extras = firewall_rules::host_extras();
+    let listener_list = extras
+        .as_ref()
+        .and_then(|e| e.listeners.clone())
+        .unwrap_or_default();
     let reviewed = store.load_reviewed().unwrap_or_default();
     let mut rows = build_rows(rules, &all_usage, &listener_list, &reviewed);
     let unmatched = build_unmatched(&store).unwrap_or_default();
-    let (stance, default_rows) = default_inbound();
+    let (stance, default_rows) = default_inbound(extras.as_ref());
     rows.extend(default_rows);
     Some(AnalysisResult {
         rows,
@@ -650,11 +668,11 @@ pub fn quick_cached_result(db_path: &Path) -> Option<AnalysisResult> {
 /// auditing is enabled (rules + scope + current listeners are still useful).
 #[cfg(not(target_os = "linux"))]
 pub fn rules_only(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult> {
-    progress("Enumerating firewall rules…");
-    let rules = firewall_rules::enumerate_rules().context("enumerating firewall rules")?;
+    progress("Enumerating firewall rules and listening sockets…");
+    let mut snap = firewall_rules::host_snapshot().context("enumerating firewall rules")?;
+    let rules = std::mem::take(&mut snap.rules);
     firewall_rules::save_rules_cache(&rules);
-    progress("Enumerating listening sockets…");
-    let listeners = listeners::enumerate_listeners().unwrap_or_default();
+    let listeners = snap.listeners.take().unwrap_or_default();
     // Evidence already ingested outlives the audit policy that produced it.
     // Someone who audited for a fortnight and then turned auditing off is
     // not back at an empty first run, and showing zeroes there would invite
@@ -671,7 +689,7 @@ pub fn rules_only(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisRes
     let mut rows = build_rows(rules, &usage, &listeners, &reviewed);
     // The default stance does not depend on evidence, so it is known on the
     // first-run screen too — before any auditing has been enabled.
-    let (stance, default_rows) = default_inbound();
+    let (stance, default_rows) = default_inbound(Some(&snap));
     rows.extend(default_rows);
     Ok(AnalysisResult {
         rows,
@@ -710,10 +728,25 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     }
 
     let checkpoint = store.checkpoint_record_id()?;
-    progress("Loading firewall rules…");
-    let mut rules = firewall_rules::enumerate_rules().context("enumerating firewall rules")?;
+    // The PowerShell snapshot (rules, interfaces, sockets, profiles) is most
+    // of the wall time; the native WFP filter enumeration and the device map
+    // need none of it, so they run while it does.
+    progress("Loading firewall rules, sockets and profiles…");
+    let (snap, pseudo, device_map) = std::thread::scope(|s| {
+        let snap = s.spawn(firewall_rules::host_snapshot);
+        progress("Enumerating WFP filters…");
+        let pseudo = wfp_pseudo_rules();
+        let device_map = app_identity::device_path_map();
+        progress("Waiting for firewall rules…");
+        let snap = snap
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("rule enumeration thread panicked")));
+        (snap, pseudo, device_map)
+    });
+    let mut snap = snap.context("enumerating firewall rules")?;
+    let mut rules = std::mem::take(&mut snap.rules);
     firewall_rules::save_rules_cache(&rules);
-    rules.extend(wfp_pseudo_rules());
+    rules.extend(pseudo);
     let now = now_iso();
     store.snapshot_rules(&rules, &now)?;
 
@@ -741,14 +774,13 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     // exercised". FilterOrigin is used only to label events that match no
     // rule scope (pure default/system traffic) in the Unattributed panel.
     let scope_index = crate::scope::ScopeIndex::build(&rules, &crate::model::vocabulary());
-    let iface_profiles = firewall_rules::interface_profile_map();
+    let iface_profiles = std::mem::take(&mut snap.iface_profiles);
 
     // everything from here to the checkpoint advance is one transaction:
     // a crash rolls back cleanly and a rerun re-ingests without double-count
     store.begin()?;
 
     progress("Ingesting Security log events…");
-    let device_map = app_identity::device_path_map();
     let mut events_processed: u64 = 0;
     let mut unmatched_events: u64 = 0;
     let mut max_record_id: Option<u64> = None;
@@ -835,10 +867,8 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     store.commit()?;
 
     // ---- report ----
-    progress("Enumerating listening sockets…");
-    let listener_list = listeners::enumerate_listeners().unwrap_or_default();
-
     progress("Building report…");
+    let listener_list = snap.listeners.take().unwrap_or_default();
     // persist bucket labels so they survive across runs
     for (id, label) in &bucket_labels {
         let _ = store.set_bucket_label(id, label);
@@ -847,7 +877,7 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     let reviewed = store.load_reviewed().unwrap_or_default();
     let mut rows = build_rows(rules, &all_usage, &listener_list, &reviewed);
     let unmatched = build_unmatched(&store)?;
-    let (stance, default_rows) = default_inbound();
+    let (stance, default_rows) = default_inbound(Some(&snap));
     rows.extend(default_rows);
 
     let ctx = ui::AuditContext {
@@ -870,4 +900,105 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
         unmatched,
         listeners: listener_list,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::default_policy::ProfileStance;
+
+    /// A failed profile read is an unknown stance with no rows — never a
+    /// claimed block.
+    #[test]
+    fn no_profiles_means_no_default_rows() {
+        let (stance, rows) = default_inbound_from(None);
+        assert!(stance.is_none());
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn profiles_become_one_default_row_per_verdict() {
+        let p = |name: &str, enabled: &str| ProfileStance {
+            name: name.into(),
+            enabled: enabled.into(),
+            inbound: "Block".into(),
+        };
+        let profiles = [
+            p("Domain", "True"),
+            p("Private", "True"),
+            p("Public", "False"),
+        ];
+        let (stance, rows) = default_inbound_from(Some(&profiles));
+        assert_eq!(stance.expect("a stance").headline, "Varies by profile");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.hits_known));
+    }
+
+    const RULE: &str = r#"{"Name":"{a}","DisplayName":"Remote Desktop","Description":null,
+        "Enabled":"True","Direction":"Inbound","Action":"Allow","Profile":"Any","Group":null,
+        "Program":null,"Protocol":"TCP","LocalPort":"3389","RemotePort":"Any","Service":null,
+        "RemoteAddress":"Any","PolicyStoreSource":"PersistentStore",
+        "PolicyStoreSourceType":"Local"}"#;
+
+    /// What `analyze` does with the one PowerShell answer: rules, interface
+    /// profiles, sockets and the default-inbound rows all come out of it.
+    #[test]
+    fn one_snapshot_feeds_rules_sockets_and_default_rows() {
+        let json = format!(
+            r#"{{"Rules":[{RULE}],"Ifaces":[{{"Index":4,"Cat":"Public"}}],
+                "Listeners":[{{"Proto":"TCP","LocalAddress":"0.0.0.0","LocalPort":3389,
+                    "Pid":1100,"ProcessName":"svchost","ProcessPath":"svchost.exe"}}],
+                "Profiles":[{{"Name":"Domain","Enabled":"True","Inbound":"Block"}},
+                    {{"Name":"Public","Enabled":"False","Inbound":"Block"}}]}}"#
+        );
+        let snap = firewall_rules::parse_snapshot(&json).expect("parses");
+        assert_eq!(snap.rules.len(), 1);
+        assert_eq!(
+            snap.iface_profiles.get(&4),
+            Some(&crate::scope::Profile::Public)
+        );
+        assert_eq!(snap.listeners.as_ref().map(|l| l.len()), Some(1));
+        let (stance, rows) = default_inbound_from(snap.stances.as_deref());
+        assert_eq!(stance.expect("a stance").headline, "Varies by profile");
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// A fragment that threw comes back null: the rules still reach the
+    /// report, and the stance is unknown rather than an assumed block.
+    #[test]
+    fn a_failed_optional_section_leaves_rules_and_no_default_rows() {
+        let json =
+            format!(r#"{{"Rules":[{RULE}],"Ifaces":null,"Listeners":null,"Profiles":null}}"#);
+        let snap = firewall_rules::parse_snapshot(&json).expect("parses");
+        assert_eq!(snap.rules.len(), 1);
+        assert!(snap.listeners.is_none());
+        let (stance, rows) = default_inbound_from(snap.stances.as_deref());
+        assert!(stance.is_none() && rows.is_empty());
+    }
+
+    /// `analyze` pays for one PowerShell process, not four: the script it
+    /// runs reads every section, and only the rules may fail the call.
+    #[test]
+    fn the_analysis_script_reads_every_section_in_one_process() {
+        let s = firewall_rules::snapshot_script(true);
+        assert!(s.contains(firewall_rules::RULES_PS));
+        for frag in [
+            firewall_rules::IFACES_PS,
+            listeners::LISTENERS_PS,
+            crate::default_policy::PROFILES_PS,
+        ] {
+            assert!(
+                s.contains(&format!("try {{{frag}}} catch")),
+                "every optional section must be read, guarded"
+            );
+        }
+    }
+
+    /// The CLI phases `analyze` reports carry elapsed time, so one run is
+    /// its own profile (#43).
+    #[test]
+    fn analysis_progress_is_timed() {
+        let line = crate::progress_line(std::time::Duration::from_millis(11_200), "Snapshot");
+        assert_eq!(line, "[ 11.2s] Snapshot");
+    }
 }

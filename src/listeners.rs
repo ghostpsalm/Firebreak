@@ -3,7 +3,6 @@
 //! cross-referenced against inbound rules so the table can show which
 //! process is actually bound to a rule's ports right now.
 
-use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::model::RuleInfo;
@@ -24,33 +23,31 @@ pub struct Listener {
     pub process_path: String,
 }
 
-pub fn enumerate_listeners() -> Result<Vec<Listener>> {
-    let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
+/// Script fragment: listening TCP sockets and bound UDP endpoints with their
+/// owning process, into `$listenerList`. Read as part of
+/// [`crate::firewall_rules::host_snapshot`]. The list is collected from the
+/// `foreach` output rather than grown with `+=`, which copies the whole
+/// array on every append.
+pub(crate) const LISTENERS_PS: &str = r#"
 $procs = @{}
-Get-Process | ForEach-Object { $procs[[int]$_.Id] = @{ Name = $_.ProcessName; Path = $_.Path } }
-$out = @()
-Get-NetTCPConnection -State Listen | ForEach-Object {
-    $p = $procs[[int]$_.OwningProcess]
-    $out += [pscustomobject]@{
-        Proto = 'TCP'; LocalAddress = [string]$_.LocalAddress; LocalPort = [int]$_.LocalPort
-        Pid = [int]$_.OwningProcess; ProcessName = [string]$p.Name; ProcessPath = [string]$p.Path
+foreach ($pr in Get-Process) { $procs[[int]$pr.Id] = @{ Name = $pr.ProcessName; Path = $pr.Path } }
+$listenerList = @(
+    foreach ($c in Get-NetTCPConnection -State Listen) {
+        $o = $procs[[int]$c.OwningProcess]
+        [pscustomobject]@{
+            Proto = 'TCP'; LocalAddress = [string]$c.LocalAddress; LocalPort = [int]$c.LocalPort
+            Pid = [int]$c.OwningProcess; ProcessName = [string]$o.Name; ProcessPath = [string]$o.Path
+        }
     }
-}
-Get-NetUDPEndpoint | ForEach-Object {
-    $p = $procs[[int]$_.OwningProcess]
-    $out += [pscustomobject]@{
-        Proto = 'UDP'; LocalAddress = [string]$_.LocalAddress; LocalPort = [int]$_.LocalPort
-        Pid = [int]$_.OwningProcess; ProcessName = [string]$p.Name; ProcessPath = [string]$p.Path
+    foreach ($c in Get-NetUDPEndpoint) {
+        $o = $procs[[int]$c.OwningProcess]
+        [pscustomobject]@{
+            Proto = 'UDP'; LocalAddress = [string]$c.LocalAddress; LocalPort = [int]$c.LocalPort
+            Pid = [int]$c.OwningProcess; ProcessName = [string]$o.Name; ProcessPath = [string]$o.Path
+        }
     }
-}
-ConvertTo-Json -InputObject @($out) -Compress
+)
 "#;
-    let json = crate::firewall_rules::run_powershell(script)?;
-    let listeners: Vec<Listener> =
-        serde_json::from_str(json.trim()).context("parsing listener JSON")?;
-    Ok(listeners)
-}
 
 /// Expand the couple of env-var forms Windows rules commonly use in Program
 /// paths, enough for basename comparison.
