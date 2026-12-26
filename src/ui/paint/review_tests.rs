@@ -101,3 +101,46 @@ fn review_window_never_paints_the_apply_dialog() {
         "control lacks the Apply dialog: {texts:?}"
     );
 }
+
+/// The stroke of every 13×13 rect the window paints — the row checkboxes —
+/// on the second pass.
+fn checkbox_strokes(app: &mut App) -> Vec<egui::Color32> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(13.0) => out.push(r.stroke.color),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    t::apply_style(&ctx);
+    let mut strokes = Vec::new();
+    for _ in 0..2 {
+        let out = ctx.run(egui::RawInput::default(), |ctx| window(app, ctx));
+        strokes.clear();
+        out.shapes
+            .iter()
+            .for_each(|c| collect(&c.shape, &mut strokes));
+    }
+    strokes
+}
+
+/// #68: a review window ignores a checkbox click (#61), so the box must not
+/// look like it will take one.
+#[test]
+fn review_window_paints_checkboxes_disabled() {
+    let strokes = checkbox_strokes(&mut review_app());
+    assert!(!strokes.is_empty(), "no checkbox painted at all");
+    assert!(
+        strokes.iter().all(|&c| c == t::DISABLED()),
+        "an enabled-looking checkbox in a review window: {strokes:?}"
+    );
+
+    // control: the same rows in a live window are drawn as live controls
+    let strokes = checkbox_strokes(&mut live(review_app()));
+    assert!(!strokes.is_empty(), "control painted no checkbox");
+    assert!(
+        strokes.iter().all(|&c| c != t::DISABLED()),
+        "a live window's checkbox drawn disabled: {strokes:?}"
+    );
+}
