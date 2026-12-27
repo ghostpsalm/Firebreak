@@ -180,7 +180,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                outln!("{}", help_text(cfg!(target_os = "linux")));
+                outln!("{}", help(cfg!(target_os = "linux")));
                 std::process::exit(0);
             }
             other => {
@@ -198,7 +198,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
 
 /// `--help`, for the platform it runs on. Both texts are built on every host
 /// so a Linux test run checks the Windows one too, and neither reads as dead.
-fn help_text(linux: bool) -> String {
+fn help(linux: bool) -> String {
     if linux {
         return LINUX_HELP.into();
     }
@@ -308,7 +308,7 @@ const WINDOWS_HELP: &str = concat!(
     \x20                   state, rules, filters, and an event attribution\n\
     \x20                   probe. Review/redact before sharing.\n\
     \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
-    REVIEW (both platforms):\n\
+    REVIEW:\n\
     \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
     \x20                   it describes another machine, so nothing in that\n\
     \x20                   window can change this host's firewall. Needs no\n\
@@ -643,7 +643,12 @@ fn run_with(args: Args) -> Result<()> {
                 // One line, no context: the whole answer is which platform
                 // can open it.
                 #[cfg(not(windows))]
-                bail!("{}", review::windows_bundle_refusal(path, &m));
+                return Err(refusal(
+                    review::windows_bundle_refusal(path, &m),
+                    args.no_ui,
+                    stderr_is_terminal(),
+                    show_notice,
+                ));
                 #[cfg(windows)]
                 {
                     let source = windows_review_source(&m);
@@ -1434,6 +1439,47 @@ fn import_for_review(path: &std::path::Path) -> Result<pipeline::AnalysisResult>
     result
 }
 
+/// A Windows bundle refused off Windows (#68). The message always goes to
+/// stderr via the returned error, but launched from a desktop entry nobody
+/// reads stderr, so it is also `show`n in a window there — unless the user
+/// asked for no window, or a terminal is attached to read it on.
+#[cfg(any(not(windows), test))]
+fn refusal(msg: String, no_ui: bool, stderr_tty: bool, show: impl FnOnce(&str)) -> anyhow::Error {
+    if !no_ui && !stderr_tty {
+        show(&msg);
+    }
+    anyhow::anyhow!(msg)
+}
+
+#[cfg(all(not(windows), test))]
+thread_local! {
+    /// A test's stand-in for the terminal: what `stderr_is_terminal` answers.
+    static TEST_STDERR_TTY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// What `show_notice` was asked to show; a test runner cannot open a window.
+    static TEST_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether anyone can read stderr. Its own seam so a test can drive
+/// `run_with`'s refusal wiring both ways.
+#[cfg(not(windows))]
+fn stderr_is_terminal() -> bool {
+    #[cfg(test)]
+    if let Some(tty) = TEST_STDERR_TTY.with(|t| t.get()) {
+        return tty;
+    }
+    std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// The #68 notice window; recorded rather than opened under test.
+#[cfg(not(windows))]
+fn show_notice(msg: &str) {
+    #[cfg(test)]
+    TEST_NOTICES.with(|n| n.borrow_mut().push(msg.to_owned()));
+    if !cfg!(test) {
+        let _ = ui::run_notice(msg.to_owned());
+    }
+}
+
 /// The source-host band for a Windows bundle, from its own manifest.
 #[cfg(any(windows, test))]
 fn windows_review_source(m: &collect::Manifest) -> String {
@@ -1613,7 +1659,7 @@ mod help_status_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_off_notice, help_text, launch, parse_args_from, printable_or_blank, progress_line,
+        audit_off_notice, help, launch, parse_args_from, printable_or_blank, progress_line,
         version_line, Launch,
     };
 
@@ -2266,15 +2312,13 @@ mod tests {
         }
     }
 
-    /// The CLI half of #46, through `run` itself: a bundle `collect` wrote on
-    /// Windows used to reach the totals reader and die on a serde error about
-    /// `backend`. Off Windows it now gets a one-line answer naming the
-    /// platform that can open it, with no context stacked under it.
+    /// A minimal Windows bundle in a directory of its own, with `run`'s
+    /// arguments for reviewing it as `flag` (`review` prints, `--review`
+    /// opens a window).
     #[cfg(not(windows))]
-    #[test]
-    fn reviewing_a_windows_bundle_here_names_windows_in_one_line() {
+    fn windows_bundle_args(flag: &str, tag: &str) -> (std::path::PathBuf, super::Args) {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("fb-run-review-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fb-run-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("b.zip");
         {
@@ -2289,8 +2333,21 @@ mod tests {
             z.write_all(b"ElfFile\0fake").unwrap();
             z.finish().unwrap();
         }
-        let mut args = parse(&["review", path.to_str().unwrap()]);
+        let mut args = parse(&[flag, path.to_str().unwrap()]);
         args.db_path = dir.join("unused.db");
+        (dir, args)
+    }
+
+    /// The CLI half of #46, through `run` itself: a bundle `collect` wrote on
+    /// Windows used to reach the totals reader and die on a serde error about
+    /// `backend`. Off Windows it now gets a one-line answer naming the
+    /// platform that can open it, with no context stacked under it.
+    #[cfg(not(windows))]
+    #[test]
+    fn reviewing_a_windows_bundle_here_names_windows_in_one_line() {
+        let (dir, mut args) = windows_bundle_args("review", "review");
+        // never open the #68 notice window under a test runner
+        args.no_ui = true;
 
         let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
         let msg = err.to_string();
@@ -2300,6 +2357,32 @@ mod tests {
         assert!(msg.contains("Windows audit bundle from WIN-PC"), "{msg}");
         assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
         assert!(!msg.contains("backend"), "{msg}");
+    }
+
+    /// #68 through `run` itself: the refusal reaches the notice window when
+    /// no terminal is attached, and only then. `refusal`'s own test covers
+    /// the decision; this covers what `run_with` hands it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_refused_windows_bundle_is_shown_when_no_terminal_is_attached() {
+        for (tty, shown) in [(false, true), (true, false)] {
+            let (dir, args) = windows_bundle_args("--review", &format!("notice-{tty}"));
+            assert!(
+                !args.no_ui,
+                "the window form, which is what a desktop entry runs"
+            );
+            super::TEST_STDERR_TTY.with(|t| t.set(Some(tty)));
+            super::TEST_NOTICES.with(|n| n.borrow_mut().clear());
+
+            let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
+            let notices = super::TEST_NOTICES.with(|n| n.borrow_mut().split_off(0));
+            super::TEST_STDERR_TTY.with(|t| t.set(None));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let want = if shown { vec![err.to_string()] } else { vec![] };
+            assert_eq!(notices, want, "tty={tty}");
+            assert!(err.to_string().contains("WIN-PC"), "{err}");
+        }
     }
 
     #[test]
@@ -2734,7 +2817,7 @@ mod tests {
         assert_eq!(code, Some(0));
         assert!(stdout.contains("--version, -V"), "{stdout}");
         // C5: the elevation line must not claim something false on Linux.
-        let windows = help_text(false);
+        let windows = help(false);
         assert!(windows.contains("Everything except --help and --version runs elevated"));
         assert!(!windows.contains("except --ui-preview and --help"));
     }

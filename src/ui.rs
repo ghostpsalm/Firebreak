@@ -1832,6 +1832,43 @@ pub fn run_review(result: crate::pipeline::AnalysisResult, source: String) -> an
     })
 }
 
+/// Show `message` in a small window of its own: the one place a refusal
+/// can be seen when Firebreak was launched without a terminal (#68). It
+/// opens through [`open_window`] like every other window, so it gets the
+/// same renderer fallback and console hand-off.
+#[cfg(not(windows))]
+pub fn run_notice(message: String) -> anyhow::Result<()> {
+    let notice_launch = |backend: renderer::Backend, app: eframe::AppCreator<'static>| {
+        let s = render_scale();
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size(Vec2::new(480.0, 180.0) * s)
+                .with_resizable(true)
+                .with_icon(std::sync::Arc::new(app_icon()))
+                .with_title("Firebreak"),
+            ..Default::default()
+        };
+        eframe::run_native("firebreak", backend.options(options), app).map_err(|e| e.to_string())
+    };
+    open_window(renderer::order(), notice_launch, move |cc| {
+        cc.egui_ctx.set_pixels_per_point(render_scale());
+        t::apply_style(&cc.egui_ctx);
+        Box::new(NoticeApp { message })
+    })
+}
+
+#[cfg(not(windows))]
+struct NoticeApp {
+    message: String,
+}
+
+#[cfg(not(windows))]
+impl eframe::App for NoticeApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        paint::notice(ctx, &self.message);
+    }
+}
+
 // ---- platform apply seam ----
 //
 // Windows toggles a flag on a rule through Set-NetFirewallRule. Linux has no

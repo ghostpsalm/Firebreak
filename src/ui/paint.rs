@@ -275,6 +275,32 @@ fn escape_closes_drawer(app: &mut App, ctx: &egui::Context) {
 
 // ---- title bar ----
 
+/// A message and a Close button, for a refusal that would otherwise be a
+/// silent exit when no terminal is attached (#68). Owns the whole window;
+/// see `ui::run_notice`.
+#[cfg(any(not(windows), test))]
+pub fn notice(ctx: &egui::Context, message: &str) {
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::none()
+                .fill(t::TABLE_BG())
+                .inner_margin(egui::Margin::same(20.0)),
+        )
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(message)
+                    .font(t::sans(13.0))
+                    .color(t::INK()),
+            );
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if dialog_button(ui, "Close", true, true).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+}
+
 fn titlebar(app: &mut App, ctx: &egui::Context) {
     let logo = app.logo_texture(ctx);
     egui::TopBottomPanel::top("titlebar")
@@ -2856,6 +2882,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             pending,
             r.target_enabled,
             partial,
+            app.read_only(),
         );
         // a review window shows the source host's state but cannot stage
         // against it
@@ -3335,6 +3362,7 @@ fn apps_summary(r: &super::RuleRow) -> String {
     }
 }
 
+#[derive(Debug, PartialEq)]
 enum CbMark {
     Check,
     Dash,
@@ -3343,15 +3371,26 @@ enum CbMark {
 
 /// `partial` = the rule stays enabled but its profile scope was narrowed —
 /// drawn as an indeterminate dash, the standard tri-state affordance.
-fn draw_checkbox(
-    p: &egui::Painter,
-    rect: Rect,
+///
+/// `disabled` = a review window (#68): the box still shows the source
+/// host's saved state, which is evidence, but greyed so it does not invite
+/// a change the window will refuse. Nothing can be staged there, so
+/// `pending` and `partial` are ignored.
+fn checkbox_style(
     saved_on: bool,
     pending: bool,
     target: bool,
     partial: bool,
-) {
-    let (border, fill, mark, mark_col) = if partial {
+    disabled: bool,
+) -> (Color32, Color32, CbMark, Color32) {
+    if disabled {
+        let mark = if saved_on {
+            CbMark::Check
+        } else {
+            CbMark::None
+        };
+        (t::DISABLED(), t::TABLE_BG(), mark, t::DISABLED())
+    } else if partial {
         (t::ACCENT(), t::TABLE_BG(), CbMark::Dash, t::ACCENT())
     } else if pending {
         if target {
@@ -3363,7 +3402,20 @@ fn draw_checkbox(
         (t::CB_SAVED_BORDER(), t::TABLE_BG(), CbMark::Check, t::INK())
     } else {
         (t::CB_EMPTY_BORDER(), t::TABLE_BG(), CbMark::None, t::INK())
-    };
+    }
+}
+
+fn draw_checkbox(
+    p: &egui::Painter,
+    rect: Rect,
+    saved_on: bool,
+    pending: bool,
+    target: bool,
+    partial: bool,
+    disabled: bool,
+) {
+    let (border, fill, mark, mark_col) =
+        checkbox_style(saved_on, pending, target, partial, disabled);
     p.rect(rect, 0.0, fill, Stroke::new(1.5_f32, border));
     match mark {
         CbMark::Check => glyph::check(p, rect.center(), 9.0, mark_col),
@@ -4860,6 +4912,23 @@ mod escape_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #68: a review window greys the box but keeps the source host's
+    /// saved state; a staged change cannot colour it there.
+    #[test]
+    fn disabled_checkbox_is_grey_and_keeps_the_saved_state() {
+        let (border, fill, mark, mark_col) = checkbox_style(true, true, false, true, true);
+        assert_eq!(border, t::DISABLED());
+        assert_eq!(fill, t::TABLE_BG());
+        assert_eq!(mark, CbMark::Check);
+        assert_eq!(mark_col, t::DISABLED());
+        let (_, _, mark, _) = checkbox_style(false, false, false, false, true);
+        assert_eq!(mark, CbMark::None);
+        // control: the live box for a rule that is on is not greyed
+        let (border, _, mark, _) = checkbox_style(true, false, true, false, false);
+        assert_ne!(border, t::DISABLED());
+        assert_eq!(mark, CbMark::Check);
+    }
 
     /// The byte counter under the progress bar. "of" only appears when there
     /// is a total to be part of.
