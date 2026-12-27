@@ -393,6 +393,18 @@ pub fn ruleset_json() -> Result<Value> {
     serde_json::from_str(&nft(&["-j", "list", "ruleset"])?).context("parsing nft JSON")
 }
 
+/// Whether every audited rule carries a counter — which is exactly when
+/// [`add_counters`] would have nothing left to add. An empty ruleset is not
+/// collecting anything. One counter the admin wrote is not enough: it
+/// survives `--restore-audit`, and "any counter" kept status saying
+/// `collecting: yes` after the counters Firebreak added were gone (#74).
+/// Asks the same question [`with_counter`] does, so a named counter
+/// (`{"counter": "x"}`, no packet count of its own) counts as counted
+/// rather than leaving a band that `enable` can never clear.
+pub fn fully_counted(rules: &[NftRule]) -> bool {
+    !rules.is_empty() && rules.iter().all(|r| has_counter(&r.expr))
+}
+
 /// Read the live ruleset.
 pub fn read_rules() -> Result<Vec<NftRule>> {
     let json: Value =
@@ -524,6 +536,9 @@ pub fn remove_counters(db_path: &std::path::Path) -> Result<String> {
 }
 
 #[cfg(test)]
+mod counted_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -561,7 +576,7 @@ mod tests {
 	}
 }"#;
 
-    fn rules() -> Vec<NftRule> {
+    pub(super) fn rules() -> Vec<NftRule> {
         let json: Value = serde_json::from_str(REAL_JSON).unwrap();
         parse_ruleset(&json, REAL_LISTING)
     }

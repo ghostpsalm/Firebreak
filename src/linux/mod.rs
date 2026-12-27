@@ -202,21 +202,32 @@ pub fn recount(backend: Backend, prior: &PriorState) -> Result<(Report, PriorSta
 /// Is this backend's instrumentation currently in place? Meaningless for a
 /// backend that needs none, which reports true.
 pub fn collection_active(backend: Backend) -> bool {
+    collection_active_with(backend, nftables::read_rules)
+}
+
+/// [`collection_active`] with the nftables read supplied, so the verdict on
+/// a real ruleset is testable without root or a live firewall.
+fn collection_active_with(
+    backend: Backend,
+    read_nft: impl FnOnce() -> Result<Vec<nftables::NftRule>>,
+) -> bool {
     match backend {
         Backend::Ufw => true,
         Backend::Firewalld => firewalld::table_exists(),
-        // Partial by nature: some rules may carry counters the admin wrote.
-        // "Active" here means Firebreak has something to read at all.
-        Backend::Nftables => nftables::read_rules()
-            .map(|rules| rules.iter().any(|r| r.counter.is_some()))
+        // Collecting means every rule is counted, i.e. `enable` has nothing
+        // left to add. "Any counter" read an admin's own counter, which
+        // survives a restore, as collection still running (#74).
+        Backend::Nftables => read_nft()
+            .map(|rules| nftables::fully_counted(&rules))
             .unwrap_or(false),
     }
 }
 
 /// Start collecting on a backend that needs instrumentation. No-op where the
-/// kernel already counts.
+/// kernel already counts. A successful enable records when collection
+/// started, here rather than at each caller so none can forget it.
 pub fn enable_collection(backend: Backend, db_path: &std::path::Path) -> Result<String> {
-    match backend {
+    let message = match backend {
         Backend::Ufw => Ok("ufw counters are always running — nothing to enable.".into()),
         Backend::Nftables => nftables::add_counters(db_path),
         Backend::Firewalld => {
@@ -229,7 +240,9 @@ pub fn enable_collection(backend: Backend, db_path: &std::path::Path) -> Result<
                 firewalld::REBOOT_CAVEAT
             ))
         }
-    }
+    }?;
+    note_collection_started(&crate::store::Store::open(db_path)?)?;
+    Ok(message)
 }
 
 /// Undo whatever `enable_collection` installed. Collected totals in the
@@ -246,6 +259,29 @@ pub fn stop_collection(backend: Backend, db_path: &std::path::Path) -> Result<St
             ))
         }
     }
+}
+
+/// Record when collection began, for `status`. Set once and never moved: a
+/// re-enable after a restore continues the same record, and the restore
+/// keeps it, as on Windows. Called after every successful enable and, on a
+/// backend that needs none, from every full pass ([`bank_pass`]).
+fn note_collection_started(store: &crate::store::Store) -> Result<()> {
+    if store.get_meta("collection_started")?.is_none() {
+        store.set_meta("collection_started", &crate::pipeline::now_iso())?;
+    }
+    Ok(())
+}
+
+/// Persist a full pass's totals. On a backend the kernel counts for free
+/// nothing ever enables collection, so its first full pass is when
+/// collection started; the stamp travels with the save so no full-pass
+/// caller can bank totals without it.
+pub fn bank_pass(store: &crate::store::Store, backend: Backend, next: &PriorState) -> Result<()> {
+    store.save_counter_state(next)?;
+    if !backend.needs_instrumentation() {
+        note_collection_started(store)?;
+    }
+    Ok(())
 }
 
 fn analyze_firewalld(prior: &PriorState) -> Result<(Report, PriorState)> {
@@ -511,6 +547,9 @@ fn analyze_nftables(prior: &PriorState) -> Result<(Report, PriorState)> {
     }
     Ok((report, next))
 }
+
+#[cfg(test)]
+mod started_tests;
 
 #[cfg(test)]
 mod tests {

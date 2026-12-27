@@ -63,7 +63,7 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
     let prior = store.load_counter_state()?;
     progress("Reading rule counters…");
     let (report, next) = super::analyze(backend, &prior)?;
-    store.save_counter_state(&next)?;
+    super::bank_pass(&store, backend, &next)?;
     // A review attests to a rule's definition and is a user artifact, not
     // derived data — it has to survive every refresh, or ticking a rule off
     // appears to work and silently resets on the next read.

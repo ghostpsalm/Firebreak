@@ -210,6 +210,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         t::set_dark(app.dark_mode);
         t::apply_visuals(ctx);
     }
+    escape_closes_drawer(app, ctx);
     titlebar(app, ctx);
     header(app, ctx);
     if let Some(hours) = app.young_evidence_hours() {
@@ -244,6 +245,32 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         egui::Id::new("winborder"),
     ))
     .rect_stroke(screen.shrink(0.5), 0.0, Stroke::new(1.0_f32, t::BORDER()));
+}
+
+/// Esc closes the innermost open panel: the rule's detail panel if one is
+/// showing, otherwise the evidence drawer (#74). It stands aside while a
+/// dialog or menu is open — those are painted later in the frame and each
+/// handles its own Esc — and while a text field has focus, where Esc is the
+/// field's to take.
+fn escape_closes_drawer(app: &mut App, ctx: &egui::Context) {
+    let busy = app.confirm_open
+        || app.apply.is_some()
+        || app.settings_open
+        || app.about_open
+        || app.update_open
+        || app.consent_open
+        || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
+    if busy || app.selected.is_none() && !app.drawer_open {
+        return;
+    }
+    if !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return;
+    }
+    if app.selected.is_some() {
+        app.selected = None;
+    } else {
+        app.drawer_open = false;
+    }
 }
 
 // ---- title bar ----
@@ -4826,6 +4853,9 @@ mod review_tests;
 
 #[cfg(test)]
 mod evidence_tests;
+
+#[cfg(test)]
+mod escape_tests;
 
 #[cfg(test)]
 mod tests {

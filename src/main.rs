@@ -180,132 +180,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                outln!(
-                    "Firebreak — Observe first. Enforce with confidence.\n\
-                     Firewall rule-usage auditor for Windows and Linux.\n\n\
-                     USAGE:\n\
-                     \x20 firebreak                 open the window\n\
-                     \x20 firebreak <COMMAND> [OPTIONS]\n\
-                     \x20 firebreak --version, -V   print the version and exit. Needs no\n\
-                     \x20                           privileges on either platform.\n\n\
-                     COMMANDS (both platforms; each also has its older flag spelling):\n\
-                     \x20 status [--json]           is this host collecting, since when, and\n\
-                     \x20                           where the data lives. Reads only.\n\
-                     \x20 rules [--unused] [--direction in|out] [--enabled] [--json]\n\
-                     \x20                           one rule per line with its hits; ? = could\n\
-                     \x20                           not be measured, which is not zero. --unused\n\
-                     \x20                           is the report's disable-candidate list.\n\
-                     \x20 report [--json]           the full text report      (= --no-ui)\n\
-                     \x20 enable                    start collecting          (= --enable-only)\n\
-                     \x20 restore                   undo enable               (= --restore-audit)\n\
-                     \x20 collect [path]            write an audit bundle     (= --collect)\n\
-                     \x20 review <bundle>           print a bundle's report   (= --review --no-ui)\n\
-                     \x20 Only enable and restore change the host, and no command edits a\n\
-                     \x20 firewall rule. Progress goes to stderr; stdout is the answer.\n\
-                     \x20 Exit codes: 0 ok, 1 error, 2 bad usage, 3 status/report on a host\n\
-                     \x20 that is not collecting.\n\n\
-                     ON LINUX: runs as root and opens the same window as Windows;\n\
-                     \x20 --no-ui prints the rule-usage report and exits instead.\n\
-                     \x20 ufw       the kernel already counts every rule, so there is nothing\n\
-                     \x20           to enable and no waiting period — the first run answers.\n\
-                     \x20 firewalld its nftables table is owner-locked and carries no counters,\n\
-                     \x20           so --enable-only installs Firebreak's own shadow counter\n\
-                     \x20           table and --restore-audit removes it again. A plain run\n\
-                     \x20           never instruments the host.\n\
-                     \x20 nftables  reads each rule's own counter, where the ruleset has one.\n\
-                     \x20           --enable-only adds counters to the rules that don't (the\n\
-                     \x20           ruleset is backed up first and every edit verified);\n\
-                     \x20           --restore-audit puts the ruleset back.\n\
-                     \x20 --reset   clear collected totals and start counting over.\n\
-                     \x20 --collect [path]  write a portable audit bundle (rules + the totals\n\
-                     \x20                   counted so far) for review on another machine.\n\
-                     \x20 --db      database path (default /var/lib/firebreak/firebreak.db)\n\
-                     \x20 The remaining options below are Windows-only.\n\n\
-                     ON WINDOWS:\n\
-                     Run without arguments for the app: it boots to the rule table, offers an\n\
-                     'Enable connection auditing' button on first run, and on later runs\n\
-                     ingests new 5156/5157 events and correlates them to firewall rules.\n\
-                     Everything except --help and --version runs elevated. Started from an\n\
-                     unelevated shell, it asks for elevation (UAC) and relays the elevated\n\
-                     run's output and exit code back to that shell.\n\n\
-                     COLLECTION:\n\
-                     \x20 --collect [path]  export an offline audit bundle (rules + network\n\
-                     \x20                   profiles + filtered Security events) as a .zip for\n\
-                     \x20                   review on another Windows machine. Default: the\n\
-                     \x20                   Desktop.\n\
-                     \x20 --enable-only     enable connection auditing, snapshot the rule set,\n\
-                     \x20                   and exit without opening the UI. Records the prior\n\
-                     \x20                   audit state first so --restore-audit can undo it.\n\
-                     \x20                   Use to start the collection clock on a host you'll\n\
-                     \x20                   analyze later. Read-only apart from the audit policy\n\
-                     \x20                   and Security log size.\n\
-                     \x20 --restore-audit   restore the audit policy and Security log size\n\
-                     \x20                   recorded before Firebreak first changed them.\n\
-                     \x20                   Collected usage data is left untouched.\n\n\
-                     ANALYSIS:\n\
-                     \x20 --no-ui           ingest new events and print a text report to the\n\
-                     \x20                   terminal instead of opening the UI. Changes neither\n\
-                     \x20                   firewall rules nor the audit policy: if auditing is\n\
-                     \x20                   off it says so, reports what exists, and exits 3.\n\
-                     \x20 --reset           clear collected usage and the ingestion checkpoint;\n\
-                     \x20                   the next run re-scans the whole Security log.\n\
-                     \x20 --db <path>       database path\n\
-                     \x20                   (default %ProgramData%\\firebreak\\firebreak.db)\n\n\
-                     DIAGNOSTICS:\n\
-                     \x20 --dump-filters    dump the live WFP filter table (filter id, name,\n\
-                     \x20                   provider data) for verifying filter->rule mapping.\n\
-                     \x20 --export-support  write a diagnostic bundle to the Desktop: audit\n\
-                     \x20                   state, rules, filters, and an event attribution\n\
-                     \x20                   probe. Review/redact before sharing.\n\
-                     \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
-                     REVIEW (both platforms):\n\
-                     \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
-                     \x20                   it describes another machine, so nothing in that\n\
-                     \x20                   window can change this host's firewall. Needs no\n\
-                     \x20                   privileges on Linux. Add --no-ui for a text report.\n\
-                     \x20                   A Linux bundle opens on either platform; a Windows\n\
-                     \x20                   bundle carries a Security log, which only Windows\n\
-                     \x20                   can replay, so it opens only on Windows.\n\n\
-                     DESKTOP (Linux):\n\
-                     \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
-                     \x20                   from the application menu. It asks for authorisation\n\
-                     \x20                   at launch (pkexec) because the audit needs root.\n\
-                     \x20                   Run it once, as root, from wherever the binary lives.\n\
-                     \x20 --uninstall-desktop  remove that entry again.\n\n\
-                     UPDATES (both platforms):\n\
-                     \x20 --check-update    report whether a newer release is published.\n\
-                     \x20 --update          download, verify and install the newest release.\n\
-                     \x20                   The download is checked against the pinned signing\n\
-                     \x20                   key and refused if it does not verify.\n\
-                     \x20                   Installed from a .deb, .rpm or Arch package, it\n\
-                     \x20                   only reports the release: apt, dnf or pacman owns\n\
-                     \x20                   the binary, so update through it instead.\n\n\
-                     TELEMETRY (both platforms, off until you say otherwise):\n\
-                     \x20 Firebreak can send one anonymous ping a day so its author knows\n\
-                     \x20 which systems to support. It is opt-in: nothing is sent until you\n\
-                     \x20 answer yes, the window asks once, and a headless run never asks and\n\
-                     \x20 never sends unless --telemetry on was run here.\n\
-                     \x20 Sent:   OS and version, CPU architecture, firewall backend, board\n\
-                     \x20         manufacturer, Firebreak's version, a rotating random install\n\
-                     \x20         ID, and which features have been used.\n\
-                     \x20 Never:  hostnames, usernames, rule names, addresses, ports, file\n\
-                     \x20         paths, serial numbers, or anything read out of your firewall.\n\
-                     \x20 Your IP is not in the message, but the server sees it as any website\n\
-                     \x20 would; it is stored only as a coarse network prefix, never in full.\n\
-                     \x20 --telemetry status   what is stored and whether pings are on\n\
-                     \x20 --telemetry preview  print the exact JSON that would be sent\n\
-                     \x20 --telemetry on|off   answer, or change the answer, at any time\n\
-                     \x20 --no-telemetry       skip the ping for this run only\n\
-                     \x20 Setting FIREBREAK_NO_TELEMETRY=1 disables it everywhere, and no\n\
-                     \x20 prompt is ever shown.\n\n\
-                     EXAMPLES:\n\
-                     \x20 firebreak --enable-only      start collecting on a server, come back\n\
-                     \x20                              in a few weeks\n\
-                     \x20 firebreak --no-ui            quick text report over what's collected\n\
-                     \x20 firebreak --restore-audit    put the host's audit config back as found\n\n\
-                     Firewall rules are only ever modified from the UI (Apply, with a\n\
-                     restorable policy backup written first) — no CLI option changes rules."
-                );
+                outln!("{}", help_text(cfg!(target_os = "linux")));
                 std::process::exit(0);
             }
             other => {
@@ -320,6 +195,238 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
     }
     args
 }
+
+/// `--help`, for the platform it runs on. Both texts are built on every host
+/// so a Linux test run checks the Windows one too, and neither reads as dead.
+fn help_text(linux: bool) -> String {
+    if linux {
+        return LINUX_HELP.into();
+    }
+    WINDOWS_HELP.into()
+}
+
+/// The telemetry section, shared word for word: both platforms send the
+/// same payload, so they describe it the same way.
+macro_rules! telemetry_help {
+    () => {
+        "TELEMETRY (both platforms, off until you say otherwise):\n\
+    \x20 Firebreak can send one anonymous ping a day so its author knows\n\
+    \x20 which systems to support. It is opt-in: nothing is sent until you\n\
+    \x20 answer yes, the window asks once, and a headless run never asks and\n\
+    \x20 never sends unless --telemetry on was run here.\n\
+    \x20 Sent:   OS and version, CPU architecture, firewall backend, board\n\
+    \x20         manufacturer, Firebreak's version, a rotating random install\n\
+    \x20         ID, and which features have been used.\n\
+    \x20 Never:  hostnames, usernames, rule names, addresses, ports, file\n\
+    \x20         paths, serial numbers, or anything read out of your firewall.\n\
+    \x20 Your IP is not in the message, but the server sees it as any website\n\
+    \x20 would; it is stored only as a coarse network prefix, never in full.\n\
+    \x20 --telemetry status   what is stored and whether pings are on\n\
+    \x20 --telemetry preview  print the exact JSON that would be sent\n\
+    \x20 --telemetry on|off   answer, or change the answer, at any time\n\
+    \x20 --no-telemetry       skip the ping for this run only\n\
+    \x20 Setting FIREBREAK_NO_TELEMETRY=1 disables it everywhere, and no\n\
+    \x20 prompt is ever shown.\n\n"
+    };
+}
+
+const WINDOWS_HELP: &str = concat!(
+    "Firebreak — Observe first. Enforce with confidence.\n\
+    Firewall rule-usage auditor for Windows and Linux.\n\n\
+    USAGE:\n\
+    \x20 firebreak                 open the window\n\
+    \x20 firebreak <COMMAND> [OPTIONS]\n\
+    \x20 firebreak --version, -V   print the version and exit. Needs no\n\
+    \x20                           privileges on either platform.\n\n\
+    COMMANDS (both platforms; each also has its older flag spelling):\n\
+    \x20 status [--json]           is this host collecting, since when, and\n\
+    \x20                           where the data lives. Reads only.\n\
+    \x20 rules [--unused] [--direction in|out] [--enabled] [--json]\n\
+    \x20                           one rule per line with its hits; ? = could\n\
+    \x20                           not be measured, which is not zero. --unused\n\
+    \x20                           is the report's disable-candidate list.\n\
+    \x20 report [--json]           the full text report      (= --no-ui)\n\
+    \x20 enable                    start collecting          (= --enable-only)\n\
+    \x20 restore                   undo enable               (= --restore-audit)\n\
+    \x20 collect [path]            write an audit bundle     (= --collect)\n\
+    \x20 review <bundle>           print a bundle's report   (= --review --no-ui)\n\
+    \x20 Only enable and restore change the host, and no command edits a\n\
+    \x20 firewall rule. Progress goes to stderr; stdout is the answer.\n\
+    \x20 Exit codes: 0 ok, 1 error, 2 bad usage, 3 status/report on a host\n\
+    \x20 that is not collecting.\n\n\
+    ON LINUX: runs as root and opens the same window as Windows;\n\
+    \x20 --no-ui prints the rule-usage report and exits instead.\n\
+    \x20 ufw       the kernel already counts every rule, so there is nothing\n\
+    \x20           to enable and no waiting period — the first run answers.\n\
+    \x20 firewalld its nftables table is owner-locked and carries no counters,\n\
+    \x20           so --enable-only installs Firebreak's own shadow counter\n\
+    \x20           table and --restore-audit removes it again. A plain run\n\
+    \x20           never instruments the host.\n\
+    \x20 nftables  reads each rule's own counter, where the ruleset has one.\n\
+    \x20           --enable-only adds counters to the rules that don't (the\n\
+    \x20           ruleset is backed up first and every edit verified);\n\
+    \x20           --restore-audit puts the ruleset back.\n\
+    \x20 --reset   clear collected totals and start counting over.\n\
+    \x20 --collect [path]  write a portable audit bundle (rules + the totals\n\
+    \x20                   counted so far) for review on another machine.\n\
+    \x20 --db      database path (default /var/lib/firebreak/firebreak.db)\n\
+    \x20 The remaining options below are Windows-only.\n\n\
+    ON WINDOWS:\n\
+    Run without arguments for the app: it boots to the rule table, offers an\n\
+    'Enable connection auditing' button on first run, and on later runs\n\
+    ingests new 5156/5157 events and correlates them to firewall rules.\n\
+    Everything except --help and --version runs elevated. Started from an\n\
+    unelevated shell, it asks for elevation (UAC) and relays the elevated\n\
+    run's output and exit code back to that shell.\n\n\
+    COLLECTION:\n\
+    \x20 --collect [path]  export an offline audit bundle (rules + network\n\
+    \x20                   profiles + filtered Security events) as a .zip for\n\
+    \x20                   review on another Windows machine. Default: the\n\
+    \x20                   Desktop.\n\
+    \x20 --enable-only     enable connection auditing, snapshot the rule set,\n\
+    \x20                   and exit without opening the UI. Records the prior\n\
+    \x20                   audit state first so --restore-audit can undo it.\n\
+    \x20                   Use to start the collection clock on a host you'll\n\
+    \x20                   analyze later. Read-only apart from the audit policy\n\
+    \x20                   and Security log size.\n\
+    \x20 --restore-audit   restore the audit policy and Security log size\n\
+    \x20                   recorded before Firebreak first changed them.\n\
+    \x20                   Collected usage data is left untouched.\n\n\
+    ANALYSIS:\n\
+    \x20 --no-ui           ingest new events and print a text report to the\n\
+    \x20                   terminal instead of opening the UI. Changes neither\n\
+    \x20                   firewall rules nor the audit policy: if auditing is\n\
+    \x20                   off it says so, reports what exists, and exits 3.\n\
+    \x20 --reset           clear collected usage and the ingestion checkpoint;\n\
+    \x20                   the next run re-scans the whole Security log.\n\
+    \x20 --db <path>       database path\n\
+    \x20                   (default %ProgramData%\\firebreak\\firebreak.db)\n\n\
+    DIAGNOSTICS:\n\
+    \x20 --dump-filters    dump the live WFP filter table (filter id, name,\n\
+    \x20                   provider data) for verifying filter->rule mapping.\n\
+    \x20 --export-support  write a diagnostic bundle to the Desktop: audit\n\
+    \x20                   state, rules, filters, and an event attribution\n\
+    \x20                   probe. Review/redact before sharing.\n\
+    \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
+    REVIEW (both platforms):\n\
+    \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
+    \x20                   it describes another machine, so nothing in that\n\
+    \x20                   window can change this host's firewall. Needs no\n\
+    \x20                   privileges on Linux. Add --no-ui for a text report.\n\
+    \x20                   A Linux bundle opens on either platform; a Windows\n\
+    \x20                   bundle carries a Security log, which only Windows\n\
+    \x20                   can replay, so it opens only on Windows.\n\n\
+    DESKTOP (Linux):\n\
+    \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
+    \x20                   from the application menu. It asks for authorisation\n\
+    \x20                   at launch (pkexec) because the audit needs root.\n\
+    \x20                   Run it once, as root, from wherever the binary lives.\n\
+    \x20 --uninstall-desktop  remove that entry again.\n\n\
+    UPDATES (both platforms):\n\
+    \x20 --check-update    report whether a newer release is published.\n\
+    \x20 --update          download, verify and install the newest release.\n\
+    \x20                   The download is checked against the pinned signing\n\
+    \x20                   key and refused if it does not verify.\n\
+    \x20                   Installed from a .deb, .rpm or Arch package, it\n\
+    \x20                   only reports the release: apt, dnf or pacman owns\n\
+    \x20                   the binary, so update through it instead.\n\n",
+    telemetry_help!(),
+    "EXAMPLES:\n\
+    \x20 firebreak --enable-only      start collecting on a server, come back\n\
+    \x20                              in a few weeks\n\
+    \x20 firebreak --no-ui            quick text report over what's collected\n\
+    \x20 firebreak --restore-audit    put the host's audit config back as found\n\n\
+    Firewall rules are only ever modified from the UI (Apply, with a\n\
+    restorable policy backup written first) — no CLI option changes rules."
+);
+
+const LINUX_HELP: &str = concat!(
+    "Firebreak — Observe first. Enforce with confidence.\n\
+    Firewall rule-usage auditor for Windows and Linux.\n\n\
+    USAGE:\n\
+    \x20 firebreak                 open the window (runs as root)\n\
+    \x20 firebreak <COMMAND> [OPTIONS]\n\
+    \x20 firebreak --version, -V   print the version and exit. Needs no\n\
+    \x20                           privileges.\n\n\
+    COMMANDS (each also has its older flag spelling):\n\
+    \x20 status [--json]           is this host collecting, since when, and\n\
+    \x20                           where the data lives. Reads only.\n\
+    \x20 rules [--unused] [--direction in|out] [--enabled] [--json]\n\
+    \x20                           one rule per line with its hits; ? = could\n\
+    \x20                           not be measured, which is not zero. --unused\n\
+    \x20                           is the report's disable-candidate list.\n\
+    \x20 report [--json]           the full text report      (= --no-ui)\n\
+    \x20 enable                    start collecting          (= --enable-only)\n\
+    \x20 restore                   undo enable               (= --restore-audit)\n\
+    \x20 collect [path]            write an audit bundle     (= --collect)\n\
+    \x20 review <bundle>           print a bundle's report   (= --review --no-ui)\n\
+    \x20 Only enable and restore change the host, and no command edits what a\n\
+    \x20 firewall rule matches. Progress goes to stderr; stdout is the answer.\n\
+    \x20 Exit codes: 0 ok, 1 error, 2 bad usage, 3 status/report on a host\n\
+    \x20 that is not collecting.\n\n\
+    ON LINUX: runs as root; without it process attribution would silently\n\
+    shrink, so Firebreak refuses instead. Evidence is each rule's kernel\n\
+    packet counter, read from whichever backend is active:\n\
+    \x20 ufw       the kernel already counts every rule, so there is nothing\n\
+    \x20           to enable and no waiting period — the first run answers.\n\
+    \x20 firewalld its nftables table is owner-locked and carries no counters,\n\
+    \x20           so Firebreak counts through a shadow table of its own.\n\
+    \x20 nftables  reads each rule's own counter, where the ruleset has one.\n\n\
+    COLLECTION:\n\
+    \x20 --enable-only     start counting and exit without opening the window.\n\
+    \x20                   ufw: nothing to do, its counters always run.\n\
+    \x20                   firewalld: installs Firebreak's shadow counter\n\
+    \x20                   table, which carries no verdicts and so changes no\n\
+    \x20                   packet's fate. A plain run never installs it.\n\
+    \x20                   nftables: adds a counter to every rule that lacks\n\
+    \x20                   one. The ruleset is backed up first and every edit\n\
+    \x20                   verified, or the whole edit is rolled back.\n\
+    \x20 --restore-audit   undo --enable-only: removes the shadow table\n\
+    \x20                   (firewalld) or puts back the ruleset recorded before\n\
+    \x20                   the counters were added (nftables). Collected totals\n\
+    \x20                   are kept.\n\
+    \x20 --collect [path]  write a portable audit bundle (rules + the totals\n\
+    \x20                   counted so far) for review on another machine.\n\n\
+    ANALYSIS:\n\
+    \x20 --no-ui           print the rule-usage report instead of opening the\n\
+    \x20                   window. Changes no counter and no rule; if the host\n\
+    \x20                   is not collecting it says so, reports what exists,\n\
+    \x20                   and exits 3.\n\
+    \x20 --reset           clear collected totals and start counting over.\n\
+    \x20 --db <path>       database path\n\
+    \x20                   (default /var/lib/firebreak/firebreak.db)\n\
+    \x20 --ui-preview      open the window with mock data (unprivileged).\n\n\
+    REVIEW:\n\
+    \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
+    \x20                   it describes another machine, so nothing in that\n\
+    \x20                   window can change this host's firewall. Needs no\n\
+    \x20                   privileges. Add --no-ui for a text report. A Linux\n\
+    \x20                   bundle opens here; a Windows bundle opens only on\n\
+    \x20                   Windows, which is the only place it can be replayed.\n\n\
+    DESKTOP:\n\
+    \x20 --install-desktop install a desktop entry so Firebreak can be started\n\
+    \x20                   from the application menu. It asks for authorisation\n\
+    \x20                   at launch (pkexec) because the audit needs root.\n\
+    \x20                   Run it once, as root, from wherever the binary lives.\n\
+    \x20 --uninstall-desktop  remove that entry again.\n\n\
+    UPDATES:\n\
+    \x20 --check-update    report whether a newer release is published.\n\
+    \x20 --update          download, verify and install the newest release.\n\
+    \x20                   The download is checked against the pinned signing\n\
+    \x20                   key and refused if it does not verify.\n\
+    \x20                   Installed from a .deb, .rpm or Arch package, it\n\
+    \x20                   only reports the release: apt, dnf or pacman owns\n\
+    \x20                   the binary, so update through it instead.\n\n",
+    telemetry_help!(),
+    "EXAMPLES:\n\
+    \x20 firebreak --enable-only      start collecting on a server, come back\n\
+    \x20                              in a few weeks\n\
+    \x20 firebreak status             is it still collecting, and since when\n\
+    \x20 firebreak --no-ui            quick text report over what's collected\n\
+    \x20 firebreak --restore-audit    remove what --enable-only added\n\n\
+    Firewall rules are only ever modified from the window (Apply, with a\n\
+    full config backup written first) — no CLI option changes rules."
+);
 
 /// Options that only make sense together are refused when they appear
 /// apart, instead of being ignored. A script that asked for JSON and got
@@ -808,7 +915,8 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
     }
 
     if args.enable_only {
-        outln!("{}", linux::enable_collection(backend, &args.db_path)?);
+        let message = linux::enable_collection(backend, &args.db_path)?;
+        outln!("{message}");
         return Ok(());
     }
     if args.restore_audit {
@@ -817,14 +925,7 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
     }
 
     if args.status {
-        let status = cli::Status {
-            version: env!("CARGO_PKG_VERSION"),
-            platform: "linux",
-            backend: backend.label().into(),
-            collecting: Some(linux::collection_active(backend)),
-            db_path: args.db_path.display().to_string(),
-            ..Default::default()
-        };
+        let status = linux_status(backend, linux::collection_active(backend), &args.db_path);
         return finish_status(&status, args.json);
     }
     if args.rules {
@@ -850,7 +951,7 @@ fn run_linux(args: &Args, backend: linux::Backend) -> Result<()> {
     if args.no_ui {
         let prior = store.load_counter_state()?;
         let (report, next) = linux::analyze(backend, &prior)?;
-        store.save_counter_state(&next)?;
+        linux::bank_pass(&store, backend, &next)?;
         print_linux_report(backend, &report);
         if !linux::collection_active(backend) {
             std::process::exit(cli::EXIT_NOT_COLLECTING);
@@ -1020,6 +1121,29 @@ fn windows_status(db_path: &std::path::Path) -> cli::Status {
             meta("prior_audit_success").is_some(),
             meta("collection_stopped").is_some(),
         ),
+    }
+}
+
+/// `status` on Linux: whether the backend is counting now, read live by the
+/// caller, and when collection started, from the store. Nothing is stored
+/// about "collecting" itself — a stored flag goes stale after a reload or a
+/// restore, and the live reading cannot (#74).
+#[cfg(target_os = "linux")]
+fn linux_status(
+    backend: linux::Backend,
+    collecting: bool,
+    db_path: &std::path::Path,
+) -> cli::Status {
+    let store = Store::open(db_path).ok();
+    let meta = |k: &str| store.as_ref().and_then(|s| s.get_meta(k).ok().flatten());
+    cli::Status {
+        version: env!("CARGO_PKG_VERSION"),
+        platform: "linux",
+        backend: backend.label().into(),
+        collecting: Some(collecting),
+        collection_started: meta("collection_started"),
+        db_path: db_path.display().to_string(),
+        ..Default::default()
     }
 }
 
@@ -1484,10 +1608,13 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 }
 
 #[cfg(test)]
+mod help_status_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        audit_off_notice, launch, parse_args_from, printable_or_blank, progress_line, version_line,
-        Launch,
+        audit_off_notice, help_text, launch, parse_args_from, printable_or_blank, progress_line,
+        version_line, Launch,
     };
 
     /// The stderr profile the owner reads before/after timings from.
@@ -2551,7 +2678,7 @@ mod tests {
     }
 
     /// `(exit code, stdout, stderr)` of parsing `argv` in a child.
-    fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
+    pub(super) fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -2607,8 +2734,9 @@ mod tests {
         assert_eq!(code, Some(0));
         assert!(stdout.contains("--version, -V"), "{stdout}");
         // C5: the elevation line must not claim something false on Linux.
-        assert!(stdout.contains("Everything except --help and --version runs elevated"));
-        assert!(!stdout.contains("except --ui-preview and --help"));
+        let windows = help_text(false);
+        assert!(windows.contains("Everything except --help and --version runs elevated"));
+        assert!(!windows.contains("except --ui-preview and --help"));
     }
 
     /// The elevated copy is shown normally only when it opens a window; a
