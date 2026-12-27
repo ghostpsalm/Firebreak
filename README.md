@@ -29,22 +29,64 @@ administrator rights.
 - **Verified** on Server 2022 Datacenter (Desktop Experience, domain-joined):
   the installer, `--check-update`, and `--dump-filters`, which read all 722 WFP
   filters in under half a second.
-- **Not yet verified:** a full collection run on Server, the window on Server
-  Core, and the window on a VM without a GPU. The window renders through
-  Direct3D 12, falling back to WARP (Windows' built-in software renderer)
-  when there is no GPU, and then to OpenGL 2.0. If none of them starts,
-  Firebreak says so instead of exiting silently. The command line
-  (`firebreak report`, `firebreak rules`) needs no display.
-- **Before enabling auditing on a busy server** (a domain controller, a
-  management or cluster-orchestration host), weigh the Security log. Connection
-  auditing records every allowed and blocked connection. Firebreak raises the
-  log's maximum size when it enables auditing, but on a chatty host older
-  security events still roll off faster than before. Check that this suits your
-  retention, or start on a quieter server. `firebreak restore` puts both the
-  audit policy and the log size back.
-- **On a domain-joined host, Group Policy can switch auditing back off** at its
-  next refresh. `firebreak status` warns when collection Firebreak enabled is
-  now off, and Firebreak's own Stop button did not do it.
+- **Not yet verified:**
+  - the window on Server, with Desktop Experience or on Server Core, and on a
+    VM without a GPU;
+  - a full collection run on Server (enable → events → report), which would
+    also confirm the inbound/outbound direction mapping on real hardware
+    ([#9](https://github.com/ghostpsalm/firebreak/issues/9));
+  - Group Policy overriding the local audit setting on a domain-joined host;
+  - Server 2016 and Server 2019 — only 2022 has been exercised;
+  - the command line's console behaviour on Server: the elevation prompt and
+    output relay, shell waiting, redirects, exit codes and output encoding;
+  - the installer on Server Core.
+
+  These move to the verified list as they are exercised.
+
+#### Server Core and hosts without a display
+
+The window renders through Direct3D 12, falling back to WARP (Windows'
+built-in software renderer) when there is no GPU, and then to OpenGL 2.0. If
+none of them starts, Firebreak says so instead of exiting silently and points
+to the command line, which needs no display. From an elevated prompt:
+
+1. `firebreak enable` — start collecting.
+2. Let evidence accrue over the collection window (see below), then
+   `firebreak status` to confirm it is still collecting, and `firebreak report`
+   or `firebreak rules --unused` for the results.
+3. Optionally, `firebreak collect <path>` writes an audit bundle that
+   `firebreak review <bundle>` opens on another Windows machine.
+4. `firebreak restore` when you are done.
+
+No command edits a firewall rule — disabling or rescoping is done from the
+window — so on Server Core Firebreak reports and you act on the findings
+yourself.
+
+#### Before enabling auditing on a busy server
+
+Connection auditing records every allowed and blocked connection. On a domain
+controller or a management or cluster-orchestration host that can be a lot of
+Security log, so weigh it first:
+
+- `wevtutil gl Security` shows the log's current maximum size and retention.
+  When Firebreak enables auditing it raises the maximum to 512 MiB if it is
+  smaller, leaves a larger one alone, and only warns if the resize fails. On a
+  chatty host older security events still roll off faster than before — check
+  that suits your retention, or start on a quieter server.
+- Once auditing is on, measure the rate over the last hour:
+
+  ```powershell
+  Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5156,5157; StartTime=(Get-Date).AddHours(-1)} | Measure-Object
+  ```
+
+- If the host forwards its Security log to a SIEM or event collector, those
+  events are forwarded and ingested too, which can carry its own cost.
+
+`firebreak restore` puts both the audit policy and the log size back.
+
+**On a domain-joined host, Group Policy can switch auditing back off** at its
+next refresh. `firebreak status` warns when collection Firebreak enabled is
+now off, and Firebreak's own Stop button did not do it.
 
 ## Start collecting early (important)
 
