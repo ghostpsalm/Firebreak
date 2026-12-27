@@ -57,6 +57,14 @@ pub fn since_with_age(iso: &str) -> String {
     format!("{stamp} ({age})")
 }
 
+/// "Wed Dec 24" — a day without the time, for naming older evidence.
+pub fn day(iso: &str) -> String {
+    match parse(iso) {
+        Some(then) => then.format("%a %b %-d").to_string(),
+        None => iso.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

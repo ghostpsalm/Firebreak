@@ -105,7 +105,11 @@ pub struct AuditContext {
     /// manifest predates the field).
     pub backend: String,
     pub auditing_active: bool,
+    /// The earliest kept evidence began — set once, never moved.
     pub collection_started: Option<String>,
+    /// When the current continuous collection began, if it was re-enabled
+    /// after an off period. Coverage is only continuous from here.
+    pub collection_resumed: Option<String>,
     pub last_ingest: Option<String>,
     pub events_processed: u64,
     pub unmatched_events: u64,
@@ -1339,7 +1343,12 @@ impl App {
         if !self.ctx_info.auditing_active {
             return None;
         }
-        let started = self.ctx_info.collection_started.as_deref()?;
+        // the current continuous run: a gap must not hide young evidence
+        let started = self
+            .ctx_info
+            .collection_resumed
+            .as_deref()
+            .or(self.ctx_info.collection_started.as_deref())?;
         let hours = time_util::hours_since(started)?;
         if hours < 24.0 * 7.0 {
             Some(hours)

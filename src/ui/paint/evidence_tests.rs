@@ -99,3 +99,73 @@ fn a_run_total_is_still_stated_after_stopping() {
     assert!(texts.contains(&want), "header: {texts:?}");
     assert!(!texts.iter().any(|t| t == NEVER), "header: {texts:?}");
 }
+
+/// A live window, auditing on, with the given collection stamps.
+fn collecting_app(started: Option<&str>, resumed: Option<&str>) -> App {
+    App::new_ready(
+        vec![row("Rule-mDNS")],
+        AuditContext {
+            auditing_active: true,
+            collection_started: started.map(Into::into),
+            collection_resumed: resumed.map(Into::into),
+            ..AuditContext::default()
+        },
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn a_re_enable_does_not_claim_coverage_across_the_gap() {
+    // #85: collected from Dec 24, off, re-enabled Dec 27
+    let mut app = collecting_app(
+        Some("2026-12-24T13:10:00.000Z"),
+        Some("2026-12-27T09:30:00.000Z"),
+    );
+    let texts = painted(&mut app, header);
+    assert!(
+        !texts.iter().any(|t| t.starts_with("Since Thu Dec 24")),
+        "header implies continuous coverage: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Since Sun Dec 27, 09:30")
+                && t.ends_with("earlier evidence from Thu Dec 24 kept")),
+        "header: {texts:?}"
+    );
+}
+
+#[test]
+fn an_unbroken_collection_keeps_its_start() {
+    let mut app = collecting_app(Some("2026-12-24T13:10:00.000Z"), None);
+    let texts = painted(&mut app, header);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Since Thu Dec 24, 13:10")),
+        "header: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("earlier evidence")),
+        "header: {texts:?}"
+    );
+}
+
+#[test]
+fn a_young_resumed_run_still_raises_the_young_evidence_band() {
+    // #85: a month-old first collection must not hide a run that restarted
+    // two hours ago
+    let ago = |h: i64| {
+        (chrono::Utc::now() - chrono::Duration::hours(h))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
+    let app = collecting_app(Some(&ago(24 * 30)), Some(&ago(2)));
+    let hours = app.young_evidence_hours().expect("no young-evidence band");
+    assert!(hours < 3.0, "measured from the first collection: {hours}");
+
+    // control: the same old start with no gap is not young
+    let app = collecting_app(Some(&ago(24 * 30)), None);
+    assert_eq!(app.young_evidence_hours(), None);
+}

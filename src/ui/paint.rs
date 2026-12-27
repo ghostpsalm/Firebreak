@@ -470,13 +470,11 @@ fn header(app: &mut App, ctx: &egui::Context) {
                     stat(ui, "Bundle snapshot", &when);
                     ui.add_space(12.0);
                 } else if active {
-                    let since = app
-                        .ctx_info
-                        .collection_started
-                        .as_deref()
-                        .map(time_util::since_with_age)
-                        .unwrap_or_else(|| "just now".into());
-                    stat(ui, collecting_label(), &format!("Since {since}"));
+                    let since = collecting_since(
+                        app.ctx_info.collection_started.as_deref(),
+                        app.ctx_info.collection_resumed.as_deref(),
+                    );
+                    stat(ui, collecting_label(), &since);
                     ui.add_space(12.0);
                     // Stop control — disables auditing (and returns to the
                     // first-run view, handy for testing that state too)
@@ -2176,6 +2174,22 @@ fn destructive_warning() -> Option<&'static str> {
     }
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+/// The header's "Since …" value. After a re-enable it names when the
+/// current collection started and that older evidence is kept, never one
+/// span that would read as continuous coverage across the off period (#85).
+fn collecting_since(started: Option<&str>, resumed: Option<&str>) -> String {
+    match (started, resumed) {
+        (Some(started), Some(resumed)) => format!(
+            "Since {} · earlier evidence from {} kept",
+            time_util::since_with_age(resumed),
+            time_util::day(started)
+        ),
+        (_, Some(resumed)) => format!("Since {}", time_util::since_with_age(resumed)),
+        (Some(started), None) => format!("Since {}", time_util::since_with_age(started)),
+        (None, None) => "Since just now".into(),
+    }
 }
 
 /// Header wording for an active collection.

@@ -373,6 +373,7 @@ fn import_events(
             backend: "wfp".into(),
             auditing_active: true,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: Some(now_iso()),
             events_processed,
             unmatched_events,
@@ -427,7 +428,8 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
         progress("Enabling Filtering Platform Connection auditing…");
         audit_control::enable_auditing()?;
     }
-    store.delete_meta("collection_stopped")?;
+    let now = now_iso();
+    note_collection_start(&store, audit_state.fully_enabled(), &now)?;
     match audit_control::security_log_max_bytes() {
         Ok(current) => {
             if current < audit_control::DEFAULT_SECURITY_LOG_BYTES {
@@ -444,10 +446,6 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
         }
         Err(e) => errln!("warning: could not read Security log size: {e:#}"),
     }
-    let now = now_iso();
-    if store.get_meta("collection_started")?.is_none() {
-        store.set_meta("collection_started", &now)?;
-    }
     if store.checkpoint_record_id()?.is_none() {
         // start the cursor at the newest existing record so pre-enable
         // history (from any earlier auditing period) isn't swept in; the
@@ -459,6 +457,24 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
     match firewall_rules::enumerate_rules() {
         Ok(rules) => store.snapshot_rules(&rules, &now)?,
         Err(e) => errln!("warning: rule snapshot failed: {e:#}"),
+    }
+    Ok(())
+}
+
+/// `collection_started` is when the earliest kept evidence began, and never
+/// moves. A re-enable after an off period also stamps `collection_resumed`,
+/// so the header can say when the current run began instead of implying
+/// continuous coverage across the gap (#85). `audit_was_on` is the state
+/// read before this enable touched it; the stop marker is read before it is
+/// cleared, because auditing found on can still follow our own Stop if
+/// something else turned it back on in between.
+fn note_collection_start(store: &Store, audit_was_on: bool, now: &str) -> Result<()> {
+    let was_off = !audit_was_on || store.get_meta("collection_stopped")?.is_some();
+    store.delete_meta("collection_stopped")?;
+    if store.get_meta("collection_started")?.is_none() {
+        store.set_meta("collection_started", now)?;
+    } else if was_off {
+        store.set_meta("collection_resumed", now)?;
     }
     Ok(())
 }
@@ -653,6 +669,7 @@ pub fn quick_cached_result(db_path: &Path) -> Option<AnalysisResult> {
             backend: "wfp".into(),
             auditing_active: true,
             collection_started: store.get_meta("collection_started").ok().flatten(),
+            collection_resumed: store.get_meta("collection_resumed").ok().flatten(),
             last_ingest: store.get_meta("last_ingest").ok().flatten(),
             events_processed: 0,
             unmatched_events: 0,
@@ -698,6 +715,7 @@ pub fn rules_only(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisRes
             backend: "wfp".into(),
             auditing_active: false,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: None,
             events_processed: 0,
             unmatched_events: 0,
@@ -887,6 +905,7 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
         backend: "wfp".into(),
         auditing_active: true,
         collection_started: store.get_meta("collection_started")?,
+        collection_resumed: store.get_meta("collection_resumed")?,
         last_ingest: store.get_meta("last_ingest")?,
         events_processed,
         unmatched_events,
@@ -906,6 +925,82 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
 mod tests {
     use super::*;
     use crate::default_policy::ProfileStance;
+
+    fn scratch_store(tag: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("fb-resumed-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        (dir, store)
+    }
+
+    const DEC24: &str = "2026-12-24T13:10:00.000Z";
+    const DEC27: &str = "2026-12-27T09:30:00.000Z";
+
+    /// The first enable is the start of the evidence, not a resumption.
+    #[test]
+    fn first_enable_stamps_started_only() {
+        let (dir, store) = scratch_store("first");
+        note_collection_start(&store, false, DEC24).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Enabling while already collecting is no gap, and moves nothing.
+    #[test]
+    fn enable_while_on_changes_nothing() {
+        let (dir, store) = scratch_store("on");
+        note_collection_start(&store, false, DEC24).unwrap();
+        note_collection_start(&store, true, DEC27).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #85: an off/on cycle records when the current run began and leaves
+    /// the earliest evidence's start where it was.
+    #[test]
+    fn off_on_cycle_stamps_resumed() {
+        let (dir, store) = scratch_store("cycle");
+        note_collection_start(&store, false, DEC24).unwrap();
+        note_collection_start(&store, false, DEC27).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(
+            store.get_meta("collection_resumed").unwrap().as_deref(),
+            Some(DEC27)
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Our own Stop, then auditing turned back on by something else before
+    /// this enable: audit reads on, but the stop marker says there was a
+    /// gap. The marker is read before it is cleared, and cleared after.
+    #[test]
+    fn stop_marker_counts_as_an_off_period() {
+        let (dir, store) = scratch_store("marker");
+        note_collection_start(&store, false, DEC24).unwrap();
+        store.set_meta("collection_stopped", DEC24).unwrap();
+        note_collection_start(&store, true, DEC27).unwrap();
+        assert_eq!(
+            store.get_meta("collection_resumed").unwrap().as_deref(),
+            Some(DEC27)
+        );
+        assert_eq!(store.get_meta("collection_stopped").unwrap(), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A failed profile read is an unknown stance with no rows — never a
     /// claimed block.
