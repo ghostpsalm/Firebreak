@@ -68,3 +68,46 @@ fn escape_leaves_the_drawer_alone_while_a_dialog_is_open() {
         assert!(app.drawer_open);
     }
 }
+
+/// egui drops focus on Esc before UI code runs, so the field cannot keep Esc
+/// for itself (#79).
+#[test]
+fn escape_in_a_focused_text_field_still_closes_the_open_rule() {
+    let mut app = App::base(None);
+    app.selected = Some(0);
+    let ctx = egui::Context::default();
+    t::apply_style(&ctx);
+    let mut text = String::new();
+    let field = egui::Id::new("filter");
+    let draw = |ctx: &egui::Context, text: &mut String, focus: bool| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(text).id(field));
+            if focus {
+                r.request_focus();
+            }
+        });
+    };
+    let _ = ctx.run(egui::RawInput::default(), |ctx| draw(ctx, &mut text, true));
+    let _ = ctx.run(egui::RawInput::default(), |ctx| draw(ctx, &mut text, false));
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(field),
+        "setup: field has focus"
+    );
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        draw(ctx, &mut text, false);
+        escape_closes_drawer(&mut app, ctx);
+    });
+    assert_eq!(app.selected, None);
+    assert_eq!(ctx.memory(|m| m.focused()), None);
+}

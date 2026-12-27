@@ -250,8 +250,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 /// Esc closes the innermost open panel: the rule's detail panel if one is
 /// showing, otherwise the evidence drawer (#74). It stands aside while a
 /// dialog or menu is open — those are painted later in the frame and each
-/// handles its own Esc — and while a text field has focus, where Esc is the
-/// field's to take.
+/// handles its own Esc. A focused text field does not keep Esc: egui drops
+/// focus on an unmodified Esc before UI code runs, so one press both
+/// unfocuses the field and closes the panel (#79).
 fn escape_closes_drawer(app: &mut App, ctx: &egui::Context) {
     let busy = app.confirm_open
         || app.apply.is_some()
@@ -259,7 +260,7 @@ fn escape_closes_drawer(app: &mut App, ctx: &egui::Context) {
         || app.about_open
         || app.update_open
         || app.consent_open
-        || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
+        || ctx.memory(|m| m.any_popup_open());
     if busy || app.selected.is_none() && !app.drawer_open {
         return;
     }
