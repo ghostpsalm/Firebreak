@@ -352,49 +352,91 @@ pub fn to_result(b: ReviewBundle) -> crate::pipeline::AnalysisResult {
 /// The same audit as a text report, for a host with no display — a server
 /// being reviewed over SSH, or a headless CI check.
 pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
-    outln!("Reviewing: {source}");
-    outln!("Read-only — this describes another machine's firewall.\n");
+    out!("{}", report_text(result, source));
+}
+
+/// As [`print_report`], rendered to a string so the whole report can be
+/// asserted on.
+fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Reviewing: {source}");
+    let _ = writeln!(
+        out,
+        "Read-only — this describes another machine's firewall.\n"
+    );
 
     let rows = &result.rows;
-    let (idle, empty): (Vec<_>, Vec<_>) = rows
+    let (idle, quiet): (Vec<_>, Vec<_>) = rows
         .iter()
         .filter(|r| r.hits_known && r.total_hits() == 0)
         .partition(|r| !r.listening.is_empty());
+    // A rule with no port to check is not "nothing listening" (#73).
+    let (empty, unscoped): (Vec<_>, Vec<_>) = quiet
+        .into_iter()
+        .partition(|r| crate::listeners::listener_scoped(&r.rule));
 
-    outln!(
+    let _ = writeln!(
+        out,
         "=== Never matched, nothing listening ({}) — strongest disable candidates ===",
         empty.len()
     );
     for r in &empty {
-        outln!(
+        let _ = writeln!(
+            out,
             "  {}  [{} {}]",
-            r.rule.display_name,
-            r.rule.direction,
-            r.rule.action
+            r.rule.display_name, r.rule.direction, r.rule.action
         );
     }
 
     if !idle.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Never matched, but something was listening ({}) ===",
             idle.len()
         );
-        outln!("(open at collection time — the port may simply have been idle)");
+        let _ = writeln!(
+            out,
+            "(open at collection time — the port may simply have been idle)"
+        );
         for r in &idle {
-            outln!("  {}  <- {}", r.rule.display_name, r.listening.join(", "));
+            let _ = writeln!(
+                out,
+                "  {}  <- {}",
+                r.rule.display_name,
+                r.listening.join(", ")
+            );
+        }
+    }
+
+    if !unscoped.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, no port to check for a listener ({}) ===",
+            unscoped.len()
+        );
+        let _ = writeln!(out, "({})", crate::listeners::UNSCOPED_NOTE);
+        for r in &unscoped {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                r.rule.display_name, r.rule.direction, r.rule.action
+            );
         }
     }
 
     let mut matched: Vec<_> = rows.iter().filter(|r| r.total_hits() > 0).collect();
     matched.sort_by_key(|r| std::cmp::Reverse(r.total_hits()));
-    outln!("\n=== Matched (most first) ===");
+    let _ = writeln!(out, "\n=== Matched (most first) ===");
     for r in matched {
         let listening = if r.listening.is_empty() {
             String::new()
         } else {
             format!("  <- {}", r.listening.join(", "))
         };
-        outln!(
+        let _ = writeln!(
+            out,
             "  {:>12}  {}{listening}",
             format!("{} packets", r.total_hits()),
             r.rule.display_name
@@ -406,21 +448,23 @@ pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
     // rule nobody ever measured.
     let unknown: Vec<_> = rows.iter().filter(|r| !r.hits_known).collect();
     if !unknown.is_empty() || !result.unmatched.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Not measurable ({}) — active, not unused ===",
             unknown.len() + result.unmatched.len()
         );
         for r in unknown {
-            outln!("  {}", r.rule.display_name);
+            let _ = writeln!(out, "  {}", r.rule.display_name);
         }
         for u in &result.unmatched {
-            outln!("  {}", u.filter_name);
+            let _ = writeln!(out, "  {}", u.filter_name);
         }
     }
 
     if !result.ctx.note.is_empty() {
-        outln!("\nNote: {}", result.ctx.note);
+        let _ = writeln!(out, "\nNote: {}", result.ctx.note);
     }
+    out
 }
 
 #[cfg(test)]
@@ -772,6 +816,37 @@ mod tests {
             Some(&crate::scope::Profile::Domain),
             "context.json must not be lost to the soft fallback"
         );
+    }
+
+    /// #73 in the bundle report: a zero-hit rule with no port says nothing
+    /// about listeners and must not sit among the strongest disable
+    /// candidates; a port rule with nothing behind it still does.
+    #[test]
+    fn a_portless_rule_is_not_reported_as_nothing_listening() {
+        let mut b = bundle();
+        let mut lo = rule("lo", "Home");
+        lo.protocol = None;
+        lo.local_port = None;
+        b.rules = vec![rule("idle-port", "Home"), lo];
+        b.totals = ["idle-port", "lo"]
+            .map(|id| RuleTotals {
+                rule_id: id.into(),
+                hits: Some(0),
+                listening: Vec::new(),
+            })
+            .into();
+
+        let text = report_text(&to_result(b), "collector");
+
+        assert!(
+            text.contains(
+                "=== Never matched, nothing listening (1) — strongest disable candidates ===\n\
+                 \x20 idle-port  [Inbound Allow]\n\
+                 \n=== Never matched, no port to check for a listener (1) ===\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\n  lo  [Inbound Allow]\n"), "{text}");
     }
 
     /// `review --no-ui` over a Windows bundle opens with the read-only

@@ -4829,7 +4829,8 @@ fn disable_reason(r: &super::RuleRow) -> String {
         .first()
         .map(|f| format!(" · flagged: {}", f.title))
         .unwrap_or_default();
-    let listen = if r.listening.is_empty() {
+    // only a rule scoped by port or program can be "not listening" (#73)
+    let listen = if r.listening.is_empty() && crate::listeners::listener_scoped(&r.rule) {
         " · not listening"
     } else {
         ""
@@ -4942,6 +4943,42 @@ mod tests {
         for item in WINDOWS_ONLY {
             assert!(!labels.iter().any(|l| l == item), "{item} offered");
         }
+    }
+
+    /// "not listening" is a claim about a port or program; a portless rule
+    /// has neither and must not carry it into the disable dialog (#73).
+    #[test]
+    fn disable_reason_says_not_listening_only_for_a_scoped_rule() {
+        let row = |protocol: Option<&str>, local_port: Option<&str>| {
+            let rule: crate::model::RuleInfo = serde_json::from_value(serde_json::json!({
+                "Name": "r", "DisplayName": "r", "Enabled": "True",
+                "Direction": "Inbound", "Action": "Allow", "Profile": "Any",
+                "Protocol": protocol, "LocalPort": local_port,
+            }))
+            .unwrap();
+            super::super::RuleRow {
+                target_enabled: true,
+                target_scopes: crate::model::ScopeSet::from_rule(
+                    &rule,
+                    &crate::model::vocabulary(),
+                ),
+                rule,
+                usage: None,
+                flags: Vec::new(),
+                seen_apps: Vec::new(),
+                listening: Vec::new(),
+                reviewed: super::super::ReviewState::No,
+                hits_known: true,
+            }
+        };
+        assert_eq!(
+            disable_reason(&row(Some("tcp"), Some("22"))),
+            "0 hits in the audit window · not listening"
+        );
+        assert_eq!(
+            disable_reason(&row(None, None)),
+            "0 hits in the audit window"
+        );
     }
 
     #[cfg(windows)]

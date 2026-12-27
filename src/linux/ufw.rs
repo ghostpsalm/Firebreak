@@ -941,4 +941,26 @@ num      pkts      bytes target     prot opt in     out     source              
         assert_eq!(p.rules[0].direction, "in");
         assert_eq!(p.rules[0].chain, "ufw-user-input");
     }
+
+    /// ufw writes a port range with a colon (`ufw allow 5000:5020/tcp`).
+    /// Read as unresolvable, the rule claimed no listener and was reported
+    /// "nothing listening" over a live socket (#73).
+    #[test]
+    fn a_colon_port_range_claims_the_listener_inside_it() {
+        let r = parse_tuple("allow tcp 5000:5020 0.0.0.0/0 any 0.0.0.0/0 in", Family::V4)
+            .expect("tuple parses");
+        let info = r.to_rule_info();
+        let ls = vec![crate::listeners::Listener {
+            proto: "TCP".into(),
+            local_address: "::".into(),
+            local_port: 5010,
+            pid: 1,
+            process_name: "app".into(),
+            process_path: "/usr/bin/app".into(),
+        }];
+        assert_eq!(
+            crate::listeners::listeners_for_rule(&info, &ls),
+            vec!["app:5010"]
+        );
+    }
 }

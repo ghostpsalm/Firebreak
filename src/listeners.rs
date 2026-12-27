@@ -64,14 +64,15 @@ fn basename(p: &str) -> &str {
 }
 
 /// Parse a firewall LocalPort spec ("80", "5000-5020", "137,138,139",
-/// mixed) into inclusive ranges. Symbolic tokens (RPC, RPCEPMap,
+/// mixed) into inclusive ranges. ufw writes a range with a colon
+/// ("5000:5020"), so that form is read too. Symbolic tokens (RPC, RPCEPMap,
 /// PlayToDiscovery, …) are unresolvable here and yield nothing — better no
 /// listener claim than a wrong one.
 pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
     spec.split(',')
         .filter_map(|entry| {
             let entry = entry.trim();
-            if let Some((a, b)) = entry.split_once('-') {
+            if let Some((a, b)) = entry.split_once(['-', ':']) {
                 match (a.trim().parse(), b.trim().parse()) {
                     (Ok(a), Ok(b)) if a <= b => Some((a, b)),
                     _ => None,
@@ -83,6 +84,42 @@ pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+fn port_spec(rule: &RuleInfo) -> Option<&str> {
+    rule.local_port
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"))
+}
+
+fn program_spec(rule: &RuleInfo) -> Option<&str> {
+    rule.program
+        .as_deref()
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"))
+}
+
+/// What the headless reports say under the heading for rules that are not
+/// [`listener_scoped`].
+pub const UNSCOPED_NOTE: &str = "portless, outbound, or a port Firebreak cannot resolve — \
+                                 listener presence says nothing about these";
+
+/// Whether listener presence says anything about this rule: inbound, and
+/// scoped by a port Firebreak can resolve or by a program. For any other
+/// rule — portless (`iif lo`, icmp), outbound, or a symbolic port like RPC —
+/// an empty listener list is not "nothing listening" (#73).
+/// [`listeners_for_rule`] claims nothing for exactly these rules, so the
+/// two cannot drift.
+pub fn listener_scoped(rule: &RuleInfo) -> bool {
+    if !rule.direction.eq_ignore_ascii_case("inbound") {
+        return false;
+    }
+    match port_spec(rule) {
+        // a port spec we can't resolve (symbolic like RPC): claim nothing
+        // rather than over-claim
+        Some(spec) => !parse_port_ranges(spec).is_empty(),
+        None => program_spec(rule).is_some(),
+    }
+}
+
 /// Which current listeners fall under an inbound rule's scope. A firewall
 /// rule only admits traffic satisfying ALL of its conditions, so listener
 /// matching is a conjunction too: protocol AND local port (when specified,
@@ -90,30 +127,12 @@ pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
 /// ports nor program ("Any") claims no listeners — the Scope column
 /// already says Any, and listing every socket would be noise.
 pub fn listeners_for_rule(rule: &RuleInfo, listeners: &[Listener]) -> Vec<String> {
-    if !rule.direction.eq_ignore_ascii_case("inbound") {
+    if !listener_scoped(rule) {
         return Vec::new();
     }
     let rule_proto = rule.protocol.as_deref().unwrap_or("Any");
-    let port_spec = rule
-        .local_port
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"));
-    let port_ranges = port_spec.map(parse_port_ranges);
-    let program = rule
-        .program
-        .as_deref()
-        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"))
-        .map(expand_program_path);
-
-    // nothing to scope on, or a port spec we can't resolve (symbolic like
-    // RPC): claim nothing rather than over-claim
-    if port_spec.is_none() && program.is_none() {
-        return Vec::new();
-    }
-    if matches!(&port_ranges, Some(r) if r.is_empty()) {
-        return Vec::new();
-    }
+    let port_ranges = port_spec(rule).map(parse_port_ranges);
+    let program = program_spec(rule).map(expand_program_path);
 
     let mut out = Vec::new();
     for l in listeners {
@@ -292,6 +311,43 @@ mod tests {
         let ls = vec![listener("TCP", 443, "x", "")];
         let r = rule("Outbound", Some("TCP"), Some("443"), None);
         assert!(listeners_for_rule(&r, &ls).is_empty());
+    }
+
+    #[test]
+    fn colon_ranges_parse_as_ufw_writes_them() {
+        assert_eq!(parse_port_ranges("5000:5020"), vec![(5000, 5020)]);
+    }
+
+    /// Only a rule listener presence can speak for is scoped; the rest must
+    /// not be reported as "nothing listening" (#73).
+    #[test]
+    fn listener_scope_needs_an_inbound_port_or_program() {
+        assert!(listener_scoped(&rule(
+            "Inbound",
+            Some("tcp"),
+            Some("22"),
+            None
+        )));
+        assert!(listener_scoped(&rule(
+            "Inbound",
+            None,
+            None,
+            Some("/usr/sbin/sshd")
+        )));
+        assert!(!listener_scoped(&rule("Inbound", None, None, None)));
+        assert!(!listener_scoped(&rule("Inbound", Some("icmp"), None, None)));
+        assert!(!listener_scoped(&rule(
+            "Outbound",
+            Some("tcp"),
+            Some("443"),
+            None
+        )));
+        assert!(!listener_scoped(&rule(
+            "Inbound",
+            Some("TCP"),
+            Some("RPC"),
+            None
+        )));
     }
 
     #[test]

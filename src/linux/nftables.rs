@@ -78,6 +78,12 @@ impl NftRule {
     }
 
     pub fn to_rule_info(&self) -> crate::model::RuleInfo {
+        // Without a port the rule can claim no listener, and every
+        // never-matched port rule read as "nothing listening" (#73).
+        let (protocol, local_port) = match dport_of(&self.expr) {
+            Some((proto, ports)) => (proto, Some(ports)),
+            None => (None, None),
+        };
         crate::model::RuleInfo {
             name: self.id(),
             display_name: if self.text.is_empty() {
@@ -93,8 +99,8 @@ impl NftRule {
             profile: "Any".into(),
             group: Some(format!("{} {}", self.table, self.chain)),
             program: None,
-            protocol: None,
-            local_port: None,
+            protocol,
+            local_port,
             remote_port: None,
             service: None,
             remote_address: None,
@@ -116,6 +122,63 @@ fn direction_of(chain: &str) -> String {
     } else {
         "Inbound".into()
     }
+}
+
+/// The rule's destination-port condition, read from the kernel's own
+/// expression: `(protocol, ports)`, protocol `None` for `th` (either), ports
+/// in the `"22"` / `"80,443"` / `"1000-2000"` form `parse_port_ranges`
+/// reads. Only an exact, single `dport ==`/`in` match resolves — a named
+/// set, a negation, a map or two dport matches yield `None`, because a
+/// guessed port can claim a listener the rule does not cover.
+fn dport_of(expr: &Value) -> Option<(Option<String>, String)> {
+    let mut found = None;
+    for item in expr.as_array()? {
+        let Some(m) = item.get("match") else {
+            continue;
+        };
+        let Some(payload) = m.get("left").and_then(|l| l.get("payload")) else {
+            continue;
+        };
+        if payload.get("field").and_then(Value::as_str) != Some("dport") {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let proto = match payload.get("protocol").and_then(Value::as_str)? {
+            p @ ("tcp" | "udp") => Some(p.to_string()),
+            "th" => None,
+            _ => return None,
+        };
+        if !matches!(m.get("op").and_then(Value::as_str), Some("==" | "in")) {
+            return None;
+        }
+        found = Some((proto, port_spec(m.get("right")?)?));
+    }
+    found
+}
+
+/// The right-hand side of a dport match as a port spec, or `None` for
+/// anything that is not a literal port, range or anonymous set of them.
+fn port_spec(right: &Value) -> Option<String> {
+    let port = |v: &Value| -> Option<u64> {
+        match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    };
+    let single = |v: &Value| -> Option<String> {
+        if let Some([a, b]) = v.get("range").and_then(Value::as_array).map(Vec::as_slice) {
+            return Some(format!("{}-{}", port(a)?, port(b)?));
+        }
+        port(v).map(|p| p.to_string())
+    };
+    if let Some(items) = right.get("set").and_then(Value::as_array) {
+        let parts: Option<Vec<String>> = items.iter().map(single).collect();
+        return parts.filter(|p| !p.is_empty()).map(|p| p.join(","));
+    }
+    single(right)
 }
 
 /// What the rule does with a packet it matches.
@@ -894,6 +957,149 @@ mod tests {
         assert_eq!(
             payload["nftables"][0]["replace"]["rule"]["userdata"],
             "future-nft"
+        );
+    }
+
+    fn tcp_listener(addr: &str, port: u32, name: &str) -> crate::listeners::Listener {
+        crate::listeners::Listener {
+            proto: "TCP".into(),
+            local_address: addr.into(),
+            local_port: port,
+            pid: 1,
+            process_name: name.into(),
+            process_path: format!("/usr/sbin/{name}"),
+        }
+    }
+
+    /// The fixture's ssh rule with its first match swapped for `dport`.
+    fn with_dport_match(m: Value) -> NftRule {
+        let mut r = rules().into_iter().find(|r| r.handle == 6).unwrap();
+        r.expr = json!([{ "match": m }, {"accept": null}]);
+        r
+    }
+
+    /// #73: `tcp dport 22 accept` was listed as "nothing listening" while
+    /// sshd held port 22 on both families, because the rule carried no port
+    /// and so could claim no listener at all.
+    #[test]
+    fn a_dport_rule_claims_the_listener_on_its_port() {
+        let rs = rules();
+        let info = rs.iter().find(|r| r.handle == 6).unwrap().to_rule_info();
+        assert_eq!(info.protocol.as_deref(), Some("tcp"));
+        assert_eq!(info.local_port.as_deref(), Some("22"));
+        let ls = vec![
+            tcp_listener("0.0.0.0", 22, "sshd"),
+            tcp_listener("::", 22, "sshd"),
+            tcp_listener("127.0.0.1", 631, "cupsd"),
+        ];
+        assert_eq!(
+            crate::listeners::listeners_for_rule(&info, &ls),
+            vec!["sshd:22"]
+        );
+    }
+
+    #[test]
+    fn dport_sets_and_ranges_resolve() {
+        let rs = rules();
+        let set = rs.iter().find(|r| r.handle == 8).unwrap().to_rule_info();
+        assert_eq!(set.local_port.as_deref(), Some("80,443"));
+        // a second, non-port match does not hide the port
+        let pg = rs.iter().find(|r| r.handle == 10).unwrap().to_rule_info();
+        assert_eq!(pg.local_port.as_deref(), Some("5432"));
+
+        let range = with_dport_match(json!({"op": "==",
+            "left": {"payload": {"protocol": "udp", "field": "dport"}},
+            "right": {"range": [1000, 2000]}}))
+        .to_rule_info();
+        assert_eq!(range.protocol.as_deref(), Some("udp"));
+        assert_eq!(range.local_port.as_deref(), Some("1000-2000"));
+
+        let mixed = with_dport_match(json!({"op": "in",
+            "left": {"payload": {"protocol": "th", "field": "dport"}},
+            "right": {"set": [53, {"range": [6000, 6010]}]}}))
+        .to_rule_info();
+        assert_eq!(mixed.protocol, None, "th matches either protocol");
+        assert_eq!(mixed.local_port.as_deref(), Some("53,6000-6010"));
+    }
+
+    /// Anything Firebreak cannot read exactly yields no port, never a guess:
+    /// a guessed port can claim a listener the rule does not cover.
+    #[test]
+    fn unresolvable_dport_matches_yield_no_port() {
+        for m in [
+            json!({"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": "@web"}),
+            json!({"op": "!=", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}),
+            json!({"op": "==", "left": {"payload": {"protocol": "sctp", "field": "dport"}}, "right": 22}),
+            json!({"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": "ssh"}),
+        ] {
+            let info = with_dport_match(m.clone()).to_rule_info();
+            assert_eq!(info.local_port, None, "{m}");
+        }
+        let mut two = with_dport_match(json!({"op": "==",
+            "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}));
+        two.expr = json!([
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 23}},
+            {"accept": null}
+        ]);
+        assert_eq!(two.to_rule_info().local_port, None);
+    }
+
+    /// #73 as the `--no-ui` report puts it: never-matched `tcp dport 22`
+    /// with sshd behind it is idle, not "nothing listening", and the
+    /// portless `iif lo` is in neither group.
+    #[test]
+    fn the_report_groups_nft_rules_by_what_listener_presence_can_say() {
+        let mut ssh = with_dport_match(json!({"op": "==",
+            "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}));
+        ssh.text = "tcp dport 22 accept".into();
+        let mut lo = with_dport_match(json!({"op": "==",
+            "left": {"meta": {"key": "iif"}}, "right": "lo"}));
+        lo.text = "iif lo accept".into();
+        let ls = vec![tcp_listener("::", 22, "sshd")];
+        let rows = [ssh, lo]
+            .iter()
+            .map(|r| {
+                let info = r.to_rule_info();
+                super::super::RuleUsageRow {
+                    listening: crate::listeners::listeners_for_rule(&info, &ls),
+                    rule: info,
+                    hits: Some(0),
+                }
+            })
+            .collect();
+        let report = super::super::Report {
+            rows,
+            note: None,
+            unmeasurable: vec![],
+        };
+        // no defaults file: the stance line is "could not be determined",
+        // and nothing here reads the live kernel
+        let sources = super::super::default_policy::Sources {
+            ufw_defaults: vec![],
+        };
+
+        let text = crate::linux_report_text(super::super::Backend::Ufw, &report, &sources);
+
+        assert!(
+            text.contains("=== Never matched, nothing listening (0)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "=== Never matched, but something is listening (1) ===\n\
+                 (the port is open and a process is behind it — it may simply be idle)\n\
+                 \x20 tcp dport 22 accept  <- sshd:22\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "=== Never matched, no port to check for a listener (1) ===\n\
+                 (portless, outbound, or a port Firebreak cannot resolve — listener presence says nothing about these)\n\
+                 \x20 iif lo accept  [Inbound Allow]\n"
+            ),
+            "{text}"
         );
     }
 }

@@ -1340,9 +1340,14 @@ fn linux_report_text(
     let unused = report.unused();
     // A never-matched rule that still has something listening behind it is a
     // different conversation from one with nothing there: the first may just
-    // be waiting for its first connection.
-    let (idle, empty): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) =
+    // be waiting for its first connection. A rule with no port to check says
+    // neither, and calling it "nothing listening" would put `iif lo` among
+    // the strongest disable candidates (#73).
+    let (idle, quiet): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) =
         unused.iter().partition(|r| !r.listening.is_empty());
+    let (empty, unscoped): (Vec<&&linux::RuleUsageRow>, Vec<_>) = quiet
+        .into_iter()
+        .partition(|r| listeners::listener_scoped(&r.rule));
     let _ = writeln!(
         out,
         "\n=== Never matched, nothing listening ({}) — strongest disable candidates ===",
@@ -1372,6 +1377,22 @@ fn linux_report_text(
                 "  {}  <- {}",
                 row.rule.display_name,
                 row.listening.join(", ")
+            );
+        }
+    }
+
+    if !unscoped.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, no port to check for a listener ({}) ===",
+            unscoped.len()
+        );
+        let _ = writeln!(out, "({})", listeners::UNSCOPED_NOTE);
+        for row in &unscoped {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                row.rule.display_name, row.rule.direction, row.rule.action
             );
         }
     }
@@ -2006,6 +2027,84 @@ mod tests {
                     "unknown must never render as {verdict}:\n{text}"
                 );
             }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// #73, end to end from the kernel's JSON: `tcp dport 22` with sshd
+        /// listening on both families was listed under "nothing listening" —
+        /// the strongest delete-me signal, over the rule a remote admin
+        /// connects through. A portless rule is not described by listener
+        /// presence at all. The rows are built exactly as `analyze_nftables`
+        /// builds them; the stance comes from a ufw file only because the
+        /// nftables one is read from the live kernel.
+        #[test]
+        fn an_nft_port_rule_with_a_listener_is_not_nothing_listening() {
+            let json: serde_json::Value = serde_json::from_str(
+                r#"{"nftables": [
+                  {"rule": {"family": "inet", "table": "fw", "chain": "input", "handle": 4,
+                    "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}},
+                             {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+                  {"rule": {"family": "inet", "table": "fw", "chain": "input", "handle": 6,
+                    "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                             {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+                  {"rule": {"family": "inet", "table": "fw", "chain": "input", "handle": 7,
+                    "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8080}},
+                             {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}
+                ]}"#,
+            )
+            .unwrap();
+            let listing = "table inet fw { # handle 1\n\
+                           \tchain input { # handle 1\n\
+                           \t\tiifname \"lo\" counter packets 0 bytes 0 accept # handle 4\n\
+                           \t\ttcp dport 22 counter packets 0 bytes 0 accept comment \"ssh\" # handle 6\n\
+                           \t\ttcp dport 8080 counter packets 0 bytes 0 accept # handle 7\n\
+                           \t}\n}";
+            let sshd = |addr: &str| crate::listeners::Listener {
+                proto: "TCP".into(),
+                local_address: addr.into(),
+                local_port: 22,
+                pid: 1,
+                process_name: "sshd".into(),
+                process_path: "/usr/sbin/sshd".into(),
+            };
+            let ls = vec![sshd("0.0.0.0"), sshd("::")];
+            let rows = crate::linux::nftables::parse_ruleset(&json, listing)
+                .iter()
+                .map(|r| {
+                    let info = r.to_rule_info();
+                    RuleUsageRow {
+                        listening: crate::listeners::listeners_for_rule(&info, &ls),
+                        rule: info,
+                        hits: r.counter,
+                    }
+                })
+                .collect();
+            let report = Report {
+                rows,
+                note: None,
+                unmeasurable: vec![],
+            };
+            let (dir, sources) = ufw_sources("nft-listen", "DEFAULT_INPUT_POLICY=\"DROP\"\n");
+
+            let text = crate::linux_report_text(Backend::Ufw, &report, &sources);
+            let sections = &text[text.find("\n=== Never matched").expect("sections")..];
+
+            assert_eq!(
+                sections,
+                concat!(
+                    "\n=== Never matched, nothing listening (1) — strongest disable candidates ===\n",
+                    "  tcp dport 8080 accept  [Inbound Allow]\n",
+                    "\n=== Never matched, but something is listening (1) ===\n",
+                    "(the port is open and a process is behind it — it may simply be idle)\n",
+                    "  tcp dport 22 accept comment \"ssh\"  <- sshd:22\n",
+                    "\n=== Never matched, no port to check for a listener (1) ===\n",
+                    "(portless, outbound, or a port Firebreak cannot resolve — listener presence says nothing about these)\n",
+                    "  iifname \"lo\" accept  [Inbound Allow]\n",
+                    "\n=== Matched (most first) ===\n",
+                ),
+                "{text}"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }
