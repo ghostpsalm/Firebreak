@@ -4802,7 +4802,8 @@ fn disable_reason(r: &super::RuleRow) -> String {
         .first()
         .map(|f| format!(" · flagged: {}", f.title))
         .unwrap_or_default();
-    let listen = if r.listening.is_empty() {
+    // only a rule scoped by a port or program can be "not listening" (#73)
+    let listen = if r.listening.is_empty() && crate::listeners::listener_check_applies(&r.rule) {
         " · not listening"
     } else {
         ""
@@ -4826,6 +4827,9 @@ mod review_tests;
 
 #[cfg(test)]
 mod evidence_tests;
+
+#[cfg(test)]
+mod listener_tests;
 
 #[cfg(test)]
 mod tests {

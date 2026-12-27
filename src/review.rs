@@ -352,49 +352,93 @@ pub fn to_result(b: ReviewBundle) -> crate::pipeline::AnalysisResult {
 /// The same audit as a text report, for a host with no display — a server
 /// being reviewed over SSH, or a headless CI check.
 pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
-    outln!("Reviewing: {source}");
-    outln!("Read-only — this describes another machine's firewall.\n");
+    out!("{}", report_text(result, source));
+}
+
+/// As [`print_report`], rendered to a string so the report is assertable.
+fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Reviewing: {source}");
+    let _ = writeln!(
+        out,
+        "Read-only — this describes another machine's firewall.\n"
+    );
 
     let rows = &result.rows;
-    let (idle, empty): (Vec<_>, Vec<_>) = rows
+    // A rule listener presence cannot speak to (outbound, no port) is not
+    // described by it at all (#73) — an old bundle's nftables rows all
+    // arrive that way.
+    let (checkable, portless): (Vec<_>, Vec<_>) = rows
         .iter()
         .filter(|r| r.hits_known && r.total_hits() == 0)
-        .partition(|r| !r.listening.is_empty());
+        .partition(|r| crate::listeners::listener_check_applies(&r.rule));
+    let (idle, empty): (Vec<_>, Vec<_>) =
+        checkable.into_iter().partition(|r| !r.listening.is_empty());
 
-    outln!(
+    let _ = writeln!(
+        out,
         "=== Never matched, nothing listening ({}) — strongest disable candidates ===",
         empty.len()
     );
     for r in &empty {
-        outln!(
+        let _ = writeln!(
+            out,
             "  {}  [{} {}]",
-            r.rule.display_name,
-            r.rule.direction,
-            r.rule.action
+            r.rule.display_name, r.rule.direction, r.rule.action
         );
     }
 
     if !idle.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Never matched, but something was listening ({}) ===",
             idle.len()
         );
-        outln!("(open at collection time — the port may simply have been idle)");
+        let _ = writeln!(
+            out,
+            "(open at collection time — the port may simply have been idle)"
+        );
         for r in &idle {
-            outln!("  {}  <- {}", r.rule.display_name, r.listening.join(", "));
+            let _ = writeln!(
+                out,
+                "  {}  <- {}",
+                r.rule.display_name,
+                r.listening.join(", ")
+            );
+        }
+    }
+
+    if !portless.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, listener presence does not apply ({}) ===",
+            portless.len()
+        );
+        let _ = writeln!(out,
+            "(listener presence says nothing about an outbound rule, a rule with no port, or one whose ports Firebreak cannot resolve)"
+        );
+        for r in &portless {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                r.rule.display_name, r.rule.direction, r.rule.action
+            );
         }
     }
 
     let mut matched: Vec<_> = rows.iter().filter(|r| r.total_hits() > 0).collect();
     matched.sort_by_key(|r| std::cmp::Reverse(r.total_hits()));
-    outln!("\n=== Matched (most first) ===");
+    let _ = writeln!(out, "\n=== Matched (most first) ===");
     for r in matched {
         let listening = if r.listening.is_empty() {
             String::new()
         } else {
             format!("  <- {}", r.listening.join(", "))
         };
-        outln!(
+        let _ = writeln!(
+            out,
             "  {:>12}  {}{listening}",
             format!("{} packets", r.total_hits()),
             r.rule.display_name
@@ -406,28 +450,33 @@ pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
     // rule nobody ever measured.
     let unknown: Vec<_> = rows.iter().filter(|r| !r.hits_known).collect();
     if !unknown.is_empty() || !result.unmatched.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Not measurable ({}) — active, not unused ===",
             unknown.len() + result.unmatched.len()
         );
         for r in unknown {
-            outln!("  {}", r.rule.display_name);
+            let _ = writeln!(out, "  {}", r.rule.display_name);
         }
         for u in &result.unmatched {
-            outln!("  {}", u.filter_name);
+            let _ = writeln!(out, "  {}", u.filter_name);
         }
     }
 
     if !result.ctx.note.is_empty() {
-        outln!("\nNote: {}", result.ctx.note);
+        let _ = writeln!(out, "\nNote: {}", result.ctx.note);
     }
+    out
 }
+
+#[cfg(test)]
+mod listener_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rule(name: &str, zone: &str) -> crate::model::RuleInfo {
+    pub(super) fn rule(name: &str, zone: &str) -> crate::model::RuleInfo {
         serde_json::from_str(&format!(
             r#"{{"Name":"{name}","DisplayName":"{name}","Enabled":"True","Direction":"Inbound",
                 "Action":"Allow","Profile":"{zone}","Protocol":"TCP","LocalPort":"22"}}"#
@@ -435,7 +484,7 @@ mod tests {
         .unwrap()
     }
 
-    fn bundle() -> ReviewBundle {
+    pub(super) fn bundle() -> ReviewBundle {
         ReviewBundle {
             manifest: ReviewManifest {
                 schema: REVIEW_SCHEMA,

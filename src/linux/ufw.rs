@@ -714,6 +714,33 @@ num      pkts      bytes target     prot opt in     out     source              
         assert_eq!(p.unreadable.len(), 1);
     }
 
+    /// ufw writes a port range as `60000:61000` (mosh's usual rule). Read as
+    /// no range at all, a rule with a live listener inside it matched nothing
+    /// and was reported "never matched, nothing listening" (#73).
+    #[test]
+    fn a_colon_port_range_matches_a_listener_inside_it() {
+        let text = "### RULES ###\n\
+                    ### tuple ### allow udp 60000:61000 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    -A ufw-user-input -p udp -m multiport --dports 60000:61000 -j ACCEPT\n\
+                    ### END RULES ###\n";
+        let p = parse_user_rules(text, Family::V4);
+        assert!(p.unreadable.is_empty(), "{:?}", p.unreadable);
+        let info = p.rules[0].to_rule_info();
+        let mosh = crate::listeners::Listener {
+            proto: "UDP".into(),
+            local_address: "::".into(),
+            local_port: 60001,
+            pid: 4242,
+            process_name: "mosh-server".into(),
+            process_path: "/usr/bin/mosh-server".into(),
+        };
+        assert!(crate::listeners::listener_check_applies(&info));
+        assert_eq!(
+            crate::listeners::listeners_for_rule(&info, &[mosh]),
+            vec!["mosh-server:60001"]
+        );
+    }
+
     fn rule(tuple_starts_with: &str) -> UfwRule {
         parsed()
             .rules

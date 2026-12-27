@@ -64,14 +64,15 @@ fn basename(p: &str) -> &str {
 }
 
 /// Parse a firewall LocalPort spec ("80", "5000-5020", "137,138,139",
-/// mixed) into inclusive ranges. Symbolic tokens (RPC, RPCEPMap,
-/// PlayToDiscovery, …) are unresolvable here and yield nothing — better no
-/// listener claim than a wrong one.
+/// mixed) into inclusive ranges. ufw writes a range as "60000:61000", so
+/// `:` separates a range too; Windows never uses it in a LocalPort.
+/// Symbolic tokens (RPC, RPCEPMap, PlayToDiscovery, …) are unresolvable
+/// here and yield nothing — better no listener claim than a wrong one.
 pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
     spec.split(',')
         .filter_map(|entry| {
             let entry = entry.trim();
-            if let Some((a, b)) = entry.split_once('-') {
+            if let Some((a, b)) = entry.split_once(['-', ':']) {
                 match (a.trim().parse(), b.trim().parse()) {
                     (Ok(a), Ok(b)) if a <= b => Some((a, b)),
                     _ => None,
@@ -83,6 +84,39 @@ pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Whether listener presence says anything about this rule at all. Only an
+/// inbound TCP/UDP (or any-protocol) rule scoped by a port Firebreak can
+/// resolve, or by a program, can be told apart from "nothing listening":
+/// a rule with no port (`iif lo`, icmp, esp) or an unresolvable one (`@set`,
+/// RPC) would otherwise read as an empty listener list, which the reports
+/// present as the strongest disable signal they give.
+pub fn listener_check_applies(rule: &RuleInfo) -> bool {
+    if !rule.direction.eq_ignore_ascii_case("inbound") {
+        return false;
+    }
+    // only TCP and UDP sockets are enumerated
+    let proto = rule.protocol.as_deref().map(str::trim).unwrap_or("Any");
+    if !["any", "tcp", "udp"]
+        .iter()
+        .any(|p| proto.eq_ignore_ascii_case(p))
+    {
+        return false;
+    }
+    let port_spec = rule
+        .local_port
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"));
+    let has_program = rule
+        .program
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"));
+    match port_spec {
+        Some(spec) => !parse_port_ranges(spec).is_empty(),
+        None => has_program,
+    }
+}
+
 /// Which current listeners fall under an inbound rule's scope. A firewall
 /// rule only admits traffic satisfying ALL of its conditions, so listener
 /// matching is a conjunction too: protocol AND local port (when specified,
@@ -90,7 +124,9 @@ pub(crate) fn parse_port_ranges(spec: &str) -> Vec<(u32, u32)> {
 /// ports nor program ("Any") claims no listeners — the Scope column
 /// already says Any, and listing every socket would be noise.
 pub fn listeners_for_rule(rule: &RuleInfo, listeners: &[Listener]) -> Vec<String> {
-    if !rule.direction.eq_ignore_ascii_case("inbound") {
+    // nothing to scope on, or a port spec we can't resolve (symbolic like
+    // RPC): claim nothing rather than over-claim
+    if !listener_check_applies(rule) {
         return Vec::new();
     }
     let rule_proto = rule.protocol.as_deref().unwrap_or("Any");
@@ -105,15 +141,6 @@ pub fn listeners_for_rule(rule: &RuleInfo, listeners: &[Listener]) -> Vec<String
         .as_deref()
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("any"))
         .map(expand_program_path);
-
-    // nothing to scope on, or a port spec we can't resolve (symbolic like
-    // RPC): claim nothing rather than over-claim
-    if port_spec.is_none() && program.is_none() {
-        return Vec::new();
-    }
-    if matches!(&port_ranges, Some(r) if r.is_empty()) {
-        return Vec::new();
-    }
 
     let mut out = Vec::new();
     for l in listeners {
@@ -285,6 +312,77 @@ mod tests {
             Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         );
         assert_eq!(listeners_for_rule(&r, &ls), vec!["chrome:5353"]);
+    }
+
+    /// ufw writes a port range as `60000:61000` (#73). Read as no range at
+    /// all, a rule with a live listener inside it matched nothing and was
+    /// reported "nothing listening".
+    #[test]
+    fn a_ufw_colon_range_matches_a_listener_inside_it() {
+        assert_eq!(parse_port_ranges("8000:8100"), vec![(8000, 8100)]);
+        let ls = vec![listener("TCP", 8050, "app", "/usr/bin/app")];
+        let r = rule("Inbound", Some("tcp"), Some("8000:8100"), None);
+        assert!(listener_check_applies(&r));
+        assert_eq!(listeners_for_rule(&r, &ls), vec!["app:8050"]);
+    }
+
+    /// Listener presence describes only a rule scoped by a port it can
+    /// resolve, or a program (#73). For the rest an empty listener list is
+    /// not "nothing listening" — it is no answer.
+    #[test]
+    fn the_listener_check_applies_only_to_a_resolvable_scope() {
+        assert!(listener_check_applies(&rule(
+            "Inbound",
+            Some("TCP"),
+            Some("22"),
+            None
+        )));
+        assert!(listener_check_applies(&rule(
+            "Inbound",
+            None,
+            Some("22"),
+            None
+        )));
+        assert!(listener_check_applies(&rule(
+            "Inbound",
+            Some("UDP"),
+            None,
+            Some(r"C:\x\chrome.exe")
+        )));
+        // no port: `iif lo accept`, `icmp`
+        assert!(!listener_check_applies(&rule("Inbound", None, None, None)));
+        assert!(!listener_check_applies(&rule(
+            "Inbound",
+            Some("icmp"),
+            None,
+            None
+        )));
+        // a protocol whose sockets are never enumerated
+        assert!(!listener_check_applies(&rule(
+            "Inbound",
+            Some("esp"),
+            None,
+            None
+        )));
+        assert!(!listener_check_applies(&rule(
+            "Inbound",
+            Some("sctp"),
+            Some("9899"),
+            None
+        )));
+        // a port Firebreak cannot resolve
+        assert!(!listener_check_applies(&rule(
+            "Inbound",
+            Some("tcp"),
+            Some("@allowed"),
+            None
+        )));
+        assert!(!listener_check_applies(&rule(
+            "Outbound",
+            Some("TCP"),
+            Some("443"),
+            None
+        )));
     }
 
     #[test]

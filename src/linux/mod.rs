@@ -596,4 +596,97 @@ mod tests {
             .map(|c| c.total());
         assert_eq!(unknown, None, "a rule never counted stays unknown");
     }
+
+    /// #73: on raw nftables, `tcp dport 22 accept` with sshd listening on
+    /// `0.0.0.0:22` and `[::]:22` was listed as "never matched, nothing
+    /// listening" — telling someone to delete the rule they connect
+    /// through — and `iif lo` got the same wording, which means nothing
+    /// for a rule with no port (nor for an outbound one). Rows go through
+    /// the backend's real `to_rule_info` and listener match, as
+    /// `linux::collect` does.
+    #[test]
+    fn a_port_rule_with_a_listener_is_never_reported_as_nothing_listening() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"nftables": [
+              {"rule": {"family": "inet", "table": "myfw", "chain": "input", "handle": 4,
+                "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iif"}}, "right": "lo"}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+              {"rule": {"family": "inet", "table": "myfw", "chain": "input", "handle": 6,
+                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+              {"rule": {"family": "inet", "table": "myfw", "chain": "input", "handle": 7,
+                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8443}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+              {"rule": {"family": "inet", "table": "myfw", "chain": "output", "handle": 9,
+                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 443}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}
+            ]}"#,
+        )
+        .unwrap();
+        let listing = "iif \"lo\" counter packets 0 bytes 0 accept # handle 4\n\
+                       tcp dport 22 counter packets 0 bytes 0 accept # handle 6\n\
+                       tcp dport 8443 counter packets 0 bytes 0 accept # handle 7\n\
+                       tcp dport 443 counter packets 0 bytes 0 accept # handle 9\n";
+        let sshd = |addr: &str| crate::listeners::Listener {
+            proto: "TCP".into(),
+            local_address: addr.into(),
+            local_port: 22,
+            pid: 812,
+            process_name: "sshd".into(),
+            process_path: "/usr/sbin/sshd".into(),
+        };
+        let live = vec![sshd("0.0.0.0"), sshd("::")];
+        let rows = nftables::parse_ruleset(&json, listing)
+            .iter()
+            .map(|r| {
+                let rule = r.to_rule_info();
+                RuleUsageRow {
+                    listening: crate::listeners::listeners_for_rule(&rule, &live),
+                    hits: r.counter,
+                    rule,
+                }
+            })
+            .collect();
+        let report = Report {
+            rows,
+            note: None,
+            unmeasurable: vec![],
+        };
+        // The backend only picks the header and stance line; ufw's reads a
+        // file this test owns, where nftables' would run `nft` on the host.
+        let dir = std::env::temp_dir().join(format!("fb-nft-listener-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let defaults = dir.join("ufw.conf");
+        std::fs::write(&defaults, "DEFAULT_INPUT_POLICY=\"DROP\"\n").unwrap();
+        let sources = default_policy::Sources {
+            ufw_defaults: vec![defaults],
+        };
+
+        let text = crate::linux_report_text(Backend::Ufw, &report, &sources);
+
+        let section = |title: &str| -> String {
+            let start = text
+                .find(title)
+                .unwrap_or_else(|| panic!("{title}:\n{text}"));
+            let rest = &text[start..];
+            rest[..rest[1..].find("\n===").map_or(rest.len(), |e| e + 1)].to_string()
+        };
+        let nothing = section("=== Never matched, nothing listening (1)");
+        assert!(nothing.contains("tcp dport 8443 accept"), "{text}");
+        assert!(!nothing.contains("dport 22 "), "{text}");
+        assert!(!nothing.contains("iif"), "{text}");
+        assert!(
+            section("=== Never matched, but something is listening (1)")
+                .contains("tcp dport 22 accept  <- sshd:22"),
+            "{text}"
+        );
+        assert!(!nothing.contains("dport 443"), "{text}");
+        // an outbound rule has a port, but no local listener answers for it
+        let moot = section("=== Never matched, listener presence does not apply (2)");
+        assert!(moot.contains("iif \"lo\" accept"), "{text}");
+        assert!(moot.contains("tcp dport 443 accept  [Outbound"), "{text}");
+        assert!(moot.contains("an outbound rule"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

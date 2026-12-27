@@ -1216,9 +1216,14 @@ fn linux_report_text(
     let unused = report.unused();
     // A never-matched rule that still has something listening behind it is a
     // different conversation from one with nothing there: the first may just
-    // be waiting for its first connection.
+    // be waiting for its first connection. A rule listener presence cannot
+    // speak to (outbound, no port, unresolvable ports) is a third group: an
+    // empty listener list there is no answer, not "nothing listening" (#73).
+    let (checkable, portless): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) = unused
+        .iter()
+        .partition(|r| listeners::listener_check_applies(&r.rule));
     let (idle, empty): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) =
-        unused.iter().partition(|r| !r.listening.is_empty());
+        checkable.into_iter().partition(|r| !r.listening.is_empty());
     let _ = writeln!(
         out,
         "\n=== Never matched, nothing listening ({}) — strongest disable candidates ===",
@@ -1248,6 +1253,25 @@ fn linux_report_text(
                 "  {}  <- {}",
                 row.rule.display_name,
                 row.listening.join(", ")
+            );
+        }
+    }
+
+    if !portless.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, listener presence does not apply ({}) ===",
+            portless.len()
+        );
+        let _ = writeln!(
+            out,
+            "(listener presence says nothing about an outbound rule, a rule with no port, or one whose ports Firebreak cannot resolve)"
+        );
+        for row in &portless {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                row.rule.display_name, row.rule.direction, row.rule.action
             );
         }
     }

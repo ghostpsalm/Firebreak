@@ -78,6 +78,7 @@ impl NftRule {
     }
 
     pub fn to_rule_info(&self) -> crate::model::RuleInfo {
+        let (protocol, local_port) = port_scope(&self.expr);
         crate::model::RuleInfo {
             name: self.id(),
             display_name: if self.text.is_empty() {
@@ -93,8 +94,8 @@ impl NftRule {
             profile: "Any".into(),
             group: Some(format!("{} {}", self.table, self.chain)),
             program: None,
-            protocol: None,
-            local_port: None,
+            protocol,
+            local_port,
             remote_port: None,
             service: None,
             remote_address: None,
@@ -115,6 +116,58 @@ fn direction_of(chain: &str) -> String {
         "Forward".into()
     } else {
         "Inbound".into()
+    }
+}
+
+/// Protocol and destination port of the rule's first `dport` match, read
+/// from the kernel's own expression, in the LocalPort spelling the listener
+/// match understands: `22`, `8000-8100`, `80,443`. Without it every rule had
+/// no port, and an empty listener list read as "nothing listening" — even
+/// for `tcp dport 22` with sshd behind it (#73). `th dport` is any
+/// protocol. A named set or service name is kept verbatim and any other
+/// shape, or a `!=`, becomes `unresolved`: a port Firebreak cannot read must
+/// never look like no port at all.
+fn port_scope(expr: &Value) -> (Option<String>, Option<String>) {
+    let Some(items) = expr.as_array() else {
+        return (None, None);
+    };
+    for m in items.iter().filter_map(|i| i.get("match")) {
+        let Some(payload) = m.pointer("/left/payload") else {
+            continue;
+        };
+        if payload.get("field").and_then(Value::as_str) != Some("dport") {
+            continue;
+        }
+        let protocol = match payload.get("protocol").and_then(Value::as_str) {
+            Some(p @ ("tcp" | "udp")) => Some(p.to_string()),
+            Some("th") => None,
+            _ => continue,
+        };
+        let right = m.get("right").unwrap_or(&Value::Null);
+        let port = match m.get("op").and_then(Value::as_str) {
+            Some("==" | "in") => match right {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) if o.contains_key("set") => o["set"]
+                    .as_array()
+                    .and_then(|members| members.iter().map(port_text).collect::<Option<Vec<_>>>())
+                    .map(|v| v.join(",")),
+                other => port_text(other),
+            },
+            _ => None,
+        };
+        return (protocol, Some(port.unwrap_or_else(|| "unresolved".into())));
+    }
+    (None, None)
+}
+
+/// One port or `{"range": [a, b]}`, as LocalPort text.
+fn port_text(v: &Value) -> Option<String> {
+    if let Some(p) = v.as_u64() {
+        return Some(p.to_string());
+    }
+    match v.get("range")?.as_array()?.as_slice() {
+        [a, b] => Some(format!("{}-{}", a.as_u64()?, b.as_u64()?)),
+        _ => None,
     }
 }
 
@@ -760,6 +813,68 @@ mod tests {
         assert_eq!(action_of(&json!([{"reject": {}}])), "Block");
         // a counter-only rule decides nothing
         assert_eq!(action_of(&json!([{"counter": null}])), "Continue");
+    }
+
+    /// The rule's port comes from the kernel's expression (#73). It used to
+    /// be left empty, so `tcp dport 22` with sshd behind it matched no
+    /// listener and was reported "never matched, nothing listening".
+    #[test]
+    fn the_rules_port_is_read_from_its_expression() {
+        let rs = rules();
+        let info = |h: u64| rs.iter().find(|r| r.handle == h).unwrap().to_rule_info();
+        let ssh = info(6);
+        assert_eq!(ssh.protocol.as_deref(), Some("tcp"));
+        assert_eq!(ssh.local_port.as_deref(), Some("22"));
+        assert_eq!(info(8).local_port.as_deref(), Some("80,443"));
+        // the dport match is the second one in this rule
+        assert_eq!(info(10).local_port.as_deref(), Some("5432"));
+        // a counter-only rule has no port at all
+        assert_eq!(info(11).local_port, None);
+        let mdns = commented_rule().to_rule_info();
+        assert_eq!(mdns.protocol.as_deref(), Some("udp"));
+        assert_eq!(mdns.local_port.as_deref(), Some("5353"));
+    }
+
+    #[test]
+    fn port_shapes_the_listener_match_cannot_read_are_never_no_port() {
+        let dport = |proto: &str, op: &str, right: Value| {
+            json!([{"match": {"op": op, "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": right}},
+                   {"accept": null}])
+        };
+        assert_eq!(
+            port_scope(&dport("tcp", "==", json!({"range": [8000, 8100]}))),
+            (Some("tcp".into()), Some("8000-8100".into()))
+        );
+        assert_eq!(
+            port_scope(&dport(
+                "udp",
+                "==",
+                json!({"set": [53, {"range": [60000, 61000]}]})
+            )),
+            (Some("udp".into()), Some("53,60000-61000".into()))
+        );
+        // `th dport` matches any transport protocol
+        assert_eq!(
+            port_scope(&dport("th", "==", json!(22))),
+            (None, Some("22".into()))
+        );
+        // a named set is kept verbatim: unresolvable, but not portless
+        assert_eq!(
+            port_scope(&dport("tcp", "==", json!("@allowed"))),
+            (Some("tcp".into()), Some("@allowed".into()))
+        );
+        assert_eq!(
+            port_scope(&dport("tcp", "!=", json!(22))),
+            (Some("tcp".into()), Some("unresolved".into()))
+        );
+        // `iif lo accept`: no port to speak of
+        assert_eq!(
+            port_scope(&json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "iif"}}, "right": "lo"}},
+                {"accept": null}
+            ])),
+            (None, None)
+        );
     }
 
     #[test]
