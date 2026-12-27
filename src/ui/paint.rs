@@ -2822,6 +2822,10 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
     let cb_resp = if synthetic {
         None
     } else {
+        // a review window shows the source host's state but cannot stage
+        // against it, so the box is drawn greyed out rather than inviting a
+        // click it will refuse (#68)
+        let read_only = app.read_only();
         draw_checkbox(
             ui.painter(),
             cb_rect,
@@ -2829,16 +2833,23 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             pending,
             r.target_enabled,
             partial,
+            !read_only,
         );
-        // a review window shows the source host's state but cannot stage
-        // against it
-        (!app.read_only()).then(|| {
+        if read_only {
             ui.interact(
                 cb_rect.expand(3.0),
                 ui.id().with(("cb", ri)),
-                Sense::click(),
+                Sense::hover(),
             )
-        })
+            .on_hover_text("Read-only: this bundle describes another machine");
+            None
+        } else {
+            Some(ui.interact(
+                cb_rect.expand(3.0),
+                ui.id().with(("cb", ri)),
+                Sense::click(),
+            ))
+        }
     };
 
     // name (+ flag)
@@ -3308,23 +3319,36 @@ fn apps_summary(r: &super::RuleRow) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CbMark {
     Check,
     Dash,
     None,
 }
 
+/// The checkbox's colours as `(border, fill, mark, mark colour)`.
 /// `partial` = the rule stays enabled but its profile scope was narrowed —
 /// drawn as an indeterminate dash, the standard tri-state affordance.
-fn draw_checkbox(
-    p: &egui::Painter,
-    rect: Rect,
+/// `enabled` false (a review window) keeps the mark, which is the source
+/// host's state, but greys it out and never shows a staged accent.
+fn checkbox_look(
     saved_on: bool,
     pending: bool,
     target: bool,
     partial: bool,
-) {
-    let (border, fill, mark, mark_col) = if partial {
+    enabled: bool,
+) -> (Color32, Color32, CbMark, Color32) {
+    if !enabled {
+        let mark = if partial {
+            CbMark::Dash
+        } else if (pending && target) || (!pending && saved_on) {
+            CbMark::Check
+        } else {
+            CbMark::None
+        };
+        return (t::DISABLED(), t::TABLE_BG(), mark, t::DISABLED());
+    }
+    if partial {
         (t::ACCENT(), t::TABLE_BG(), CbMark::Dash, t::ACCENT())
     } else if pending {
         if target {
@@ -3336,7 +3360,19 @@ fn draw_checkbox(
         (t::CB_SAVED_BORDER(), t::TABLE_BG(), CbMark::Check, t::INK())
     } else {
         (t::CB_EMPTY_BORDER(), t::TABLE_BG(), CbMark::None, t::INK())
-    };
+    }
+}
+
+fn draw_checkbox(
+    p: &egui::Painter,
+    rect: Rect,
+    saved_on: bool,
+    pending: bool,
+    target: bool,
+    partial: bool,
+    enabled: bool,
+) {
+    let (border, fill, mark, mark_col) = checkbox_look(saved_on, pending, target, partial, enabled);
     p.rect(rect, 0.0, fill, Stroke::new(1.5_f32, border));
     match mark {
         CbMark::Check => glyph::check(p, rect.center(), 9.0, mark_col),

@@ -150,7 +150,10 @@ firewall. `review::detect` tells the formats apart from the manifest
 (`backend` vs `collector`, or an `events.evtx`) and `main` routes on it: a
 totals bundle opens on either platform; a Windows bundle replays through
 `pipeline::import_bundle` on Windows and gets a one-line refusal elsewhere,
-because the replay needs the Windows event API (#46). `collect.ps1` under
+because the replay needs the Windows event API (#46) — on stderr, and also
+in a small window (`ui::show_refusal`) when stderr is not a terminal and a
+desktop is present, so a launch from a menu is not a silent exit (#68).
+`collect.ps1` under
 PowerShell 5.1 writes a UTF-8 BOM on every entry; `collect::read_entry_opt`
 strips it, so keep both readers on that function.
 

@@ -258,7 +258,7 @@ fn parse_args_from(args_iter: impl Iterator<Item = String>) -> Args {
                      \x20                   state, rules, filters, and an event attribution\n\
                      \x20                   probe. Review/redact before sharing.\n\
                      \x20 --ui-preview      open the UI with mock data (unprivileged on Linux).\n\n\
-                     REVIEW (both platforms):\n\
+                     REVIEW:\n\
                      \x20 --review <path>   open an audit bundle collected elsewhere. Read-only:\n\
                      \x20                   it describes another machine, so nothing in that\n\
                      \x20                   window can change this host's firewall. Needs no\n\
@@ -534,9 +534,16 @@ fn run_with(args: Args) -> Result<()> {
             }
             review::BundleKind::Windows(m) => {
                 // One line, no context: the whole answer is which platform
-                // can open it.
+                // can open it. Launched with no terminal, stderr is unseen,
+                // so it is shown in a window as well (#68).
                 #[cfg(not(windows))]
-                bail!("{}", review::windows_bundle_refusal(path, &m));
+                {
+                    let msg = review::windows_bundle_refusal(path, &m);
+                    if !args.no_ui {
+                        ui::show_refusal(&msg);
+                    }
+                    bail!("{msg}");
+                }
                 #[cfg(windows)]
                 {
                     let source = windows_review_source(&m);
@@ -1484,6 +1491,9 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 }
 
 #[cfg(test)]
+mod help_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         audit_off_notice, launch, parse_args_from, printable_or_blank, progress_line, version_line,
@@ -2173,6 +2183,40 @@ mod tests {
         assert!(msg.contains("Windows audit bundle from WIN-PC"), "{msg}");
         assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
         assert!(!msg.contains("backend"), "{msg}");
+        // `review` is the headless form: stderr only, no notice window (#68).
+        assert!(crate::ui::take_shown().is_empty(), "a notice under --no-ui");
+    }
+
+    /// `--review` with a window wanted: launched from a desktop entry nobody
+    /// reads stderr, so the same line goes to the notice as well (#68).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_windowed_windows_bundle_refusal_shows_the_notice() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fb-run-review-noui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("b.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let opt = zip::write::SimpleFileOptions::default();
+            z.start_file("manifest.json", opt).unwrap();
+            z.write_all(
+                br#"{"schema":1,"hostname":"WIN-PC","os":"Windows","collected_at":"2026-12-24T00:00:00Z","firebreak_version":"0.7.90","collector":"exe"}"#,
+            )
+            .unwrap();
+            z.start_file("events.evtx", opt).unwrap();
+            z.write_all(b"ElfFile\0fake").unwrap();
+            z.finish().unwrap();
+        }
+        let mut args = parse(&["--review", path.to_str().unwrap()]);
+        assert!(!args.no_ui);
+        args.db_path = dir.join("unused.db");
+
+        let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
+        let _ = std::fs::remove_dir_all(&dir);
+        let msg = err.to_string();
+        assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
+        assert_eq!(crate::ui::take_shown(), vec![msg]);
     }
 
     #[test]
@@ -2551,7 +2595,7 @@ mod tests {
     }
 
     /// `(exit code, stdout, stderr)` of parsing `argv` in a child.
-    fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
+    pub(crate) fn parse_in_child(argv: &[&str]) -> (Option<i32>, String, String) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

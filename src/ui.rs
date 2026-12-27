@@ -1611,8 +1611,15 @@ impl App {
 // rendering
 // ─────────────────────────────────────────────────────────────────────────
 
+#[cfg(not(windows))]
+mod notice;
 mod paint;
 mod renderer;
+
+#[cfg(not(windows))]
+pub use notice::show_refusal;
+#[cfg(all(test, not(windows)))]
+pub use notice::take_shown;
 
 #[cfg(test)]
 mod review_tests;
