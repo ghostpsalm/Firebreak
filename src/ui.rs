@@ -106,6 +106,11 @@ pub struct AuditContext {
     pub backend: String,
     pub auditing_active: bool,
     pub collection_started: Option<String>,
+    /// When collection was last switched back on after an off period, if it
+    /// ever was. The header's "Since" names this rather than the first
+    /// start, because the gap means the first start is not continuous
+    /// coverage.
+    pub collection_resumed: Option<String>,
     pub last_ingest: Option<String>,
     pub events_processed: u64,
     pub unmatched_events: u64,

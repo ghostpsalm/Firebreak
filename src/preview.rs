@@ -446,6 +446,7 @@ pub fn run() -> Result<()> {
             backend: "wfp".into(),
             auditing_active: true,
             collection_started: Some(iso_ago(15 * 24 * 60)),
+            collection_resumed: None,
             last_ingest: Some(iso_ago(2)),
             events_processed: 1_482_306,
             unmatched_events: 1_204,

@@ -187,6 +187,7 @@ fn fold(
             backend: backend.label().into(),
             auditing_active: collecting,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: Some(crate::pipeline::now_iso()),
             // Counters are totals, not a per-run event stream: this is
             // everything counted so far, not what this run ingested.

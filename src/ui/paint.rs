@@ -470,13 +470,11 @@ fn header(app: &mut App, ctx: &egui::Context) {
                     stat(ui, "Bundle snapshot", &when);
                     ui.add_space(12.0);
                 } else if active {
-                    let since = app
-                        .ctx_info
-                        .collection_started
-                        .as_deref()
-                        .map(time_util::since_with_age)
-                        .unwrap_or_else(|| "just now".into());
-                    stat(ui, collecting_label(), &format!("Since {since}"));
+                    let since = time_util::collecting_since(
+                        app.ctx_info.collection_started.as_deref(),
+                        app.ctx_info.collection_resumed.as_deref(),
+                    );
+                    stat(ui, collecting_label(), &since);
                     ui.add_space(12.0);
                     // Stop control — disables auditing (and returns to the
                     // first-run view, handy for testing that state too)
@@ -4910,6 +4908,9 @@ mod evidence_tests;
 
 #[cfg(test)]
 mod escape_tests;
+
+#[cfg(test)]
+mod since_tests;
 
 #[cfg(test)]
 mod tests {

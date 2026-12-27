@@ -373,6 +373,7 @@ fn import_events(
             backend: "wfp".into(),
             auditing_active: true,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: Some(now_iso()),
             events_processed,
             unmatched_events,
@@ -414,9 +415,68 @@ pub fn stop_collection(db_path: &Path) -> Result<String> {
     Ok("Connection auditing turned off. Collected evidence is kept.".into())
 }
 
+/// Records when collection started. The first enable sets
+/// `collection_started`, which never moves after that (`status` and
+/// `report --json` report it as the first start). An enable that turns
+/// auditing back on after an off period sets `collection_resumed` as well:
+/// the ingest resumes from the old checkpoint and nothing in the log marks
+/// the gap, so this is the only record that coverage was not continuous.
+/// An enable while auditing is already on changes nothing.
+pub(crate) fn stamp_collection_start(store: &Store, was_collecting: bool, now: &str) -> Result<()> {
+    if store.get_meta("collection_started")?.is_none() {
+        store.set_meta("collection_started", now)?;
+    } else if !was_collecting {
+        store.set_meta("collection_resumed", now)?;
+    }
+    Ok(())
+}
+
+/// The host calls [`enable_collection`] makes, so its sequencing — above
+/// all that the resume stamp sees the audit state from *before* the enable —
+/// is testable from any host.
+trait CollectionHost {
+    fn query_audit_state(&self) -> Result<audit_control::AuditState>;
+    fn enable_auditing(&self) -> Result<()>;
+    fn security_log_max_bytes(&self) -> Result<u64>;
+    fn set_security_log_max_bytes(&self, bytes: u64) -> Result<()>;
+    fn newest_record_id(&self) -> Result<Option<u64>>;
+    fn enumerate_rules(&self) -> Result<Vec<crate::model::RuleInfo>>;
+}
+
+struct LiveHost;
+
+impl CollectionHost for LiveHost {
+    fn query_audit_state(&self) -> Result<audit_control::AuditState> {
+        audit_control::query_audit_state()
+    }
+    fn enable_auditing(&self) -> Result<()> {
+        audit_control::enable_auditing()
+    }
+    fn security_log_max_bytes(&self) -> Result<u64> {
+        audit_control::security_log_max_bytes()
+    }
+    fn set_security_log_max_bytes(&self, bytes: u64) -> Result<()> {
+        audit_control::set_security_log_max_bytes(bytes)
+    }
+    fn newest_record_id(&self) -> Result<Option<u64>> {
+        event_query::newest_record_id()
+    }
+    fn enumerate_rules(&self) -> Result<Vec<crate::model::RuleInfo>> {
+        firewall_rules::enumerate_rules()
+    }
+}
+
 pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> {
+    enable_collection_on(&LiveHost, db_path, progress)
+}
+
+fn enable_collection_on(
+    host: &dyn CollectionHost,
+    db_path: &Path,
+    progress: &dyn Fn(&str),
+) -> Result<()> {
     let store = Store::open(db_path)?;
-    let audit_state = audit_control::query_audit_state()?;
+    let audit_state = host.query_audit_state()?;
     if !audit_state.fully_enabled() {
         // record what we're about to change, once, so --restore-audit can
         // put the host back exactly as found
@@ -425,19 +485,19 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
             store.set_meta("prior_audit_failure", &audit_state.failure.to_string())?;
         }
         progress("Enabling Filtering Platform Connection auditing…");
-        audit_control::enable_auditing()?;
+        host.enable_auditing()?;
     }
     store.delete_meta("collection_stopped")?;
-    match audit_control::security_log_max_bytes() {
+    match host.security_log_max_bytes() {
         Ok(current) => {
             if current < audit_control::DEFAULT_SECURITY_LOG_BYTES {
                 if store.get_meta("prior_log_max_bytes")?.is_none() {
                     store.set_meta("prior_log_max_bytes", &current.to_string())?;
                 }
                 progress("Raising Security log size…");
-                if let Err(e) = audit_control::set_security_log_max_bytes(
-                    audit_control::DEFAULT_SECURITY_LOG_BYTES,
-                ) {
+                if let Err(e) =
+                    host.set_security_log_max_bytes(audit_control::DEFAULT_SECURITY_LOG_BYTES)
+                {
                     errln!("warning: could not resize Security log: {e:#}");
                 }
             }
@@ -445,18 +505,16 @@ pub fn enable_collection(db_path: &Path, progress: &dyn Fn(&str)) -> Result<()> 
         Err(e) => errln!("warning: could not read Security log size: {e:#}"),
     }
     let now = now_iso();
-    if store.get_meta("collection_started")?.is_none() {
-        store.set_meta("collection_started", &now)?;
-    }
+    stamp_collection_start(&store, audit_state.fully_enabled(), &now)?;
     if store.checkpoint_record_id()?.is_none() {
         // start the cursor at the newest existing record so pre-enable
         // history (from any earlier auditing period) isn't swept in; the
         // adoption path in analyze() handles auditing that predates us
-        let start = event_query::newest_record_id()?.unwrap_or(0);
+        let start = host.newest_record_id()?.unwrap_or(0);
         store.set_checkpoint_record_id(start)?;
     }
     progress("Snapshotting rule set…");
-    match firewall_rules::enumerate_rules() {
+    match host.enumerate_rules() {
         Ok(rules) => store.snapshot_rules(&rules, &now)?,
         Err(e) => errln!("warning: rule snapshot failed: {e:#}"),
     }
@@ -653,6 +711,7 @@ pub fn quick_cached_result(db_path: &Path) -> Option<AnalysisResult> {
             backend: "wfp".into(),
             auditing_active: true,
             collection_started: store.get_meta("collection_started").ok().flatten(),
+            collection_resumed: store.get_meta("collection_resumed").ok().flatten(),
             last_ingest: store.get_meta("last_ingest").ok().flatten(),
             events_processed: 0,
             unmatched_events: 0,
@@ -698,6 +757,7 @@ pub fn rules_only(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisRes
             backend: "wfp".into(),
             auditing_active: false,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: None,
             events_processed: 0,
             unmatched_events: 0,
@@ -887,6 +947,7 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
         backend: "wfp".into(),
         auditing_active: true,
         collection_started: store.get_meta("collection_started")?,
+        collection_resumed: store.get_meta("collection_resumed")?,
         last_ingest: store.get_meta("last_ingest")?,
         events_processed,
         unmatched_events,
@@ -906,6 +967,128 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
 mod tests {
     use super::*;
     use crate::default_policy::ProfileStance;
+
+    fn scratch_store(tag: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("fb-stamp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Store::open(&dir.join("t.db")).unwrap()
+    }
+
+    const DEC24: &str = "2026-12-24T13:10:00Z";
+    const DEC27: &str = "2026-12-27T09:00:00Z";
+
+    /// #85: a first enable records the start and nothing else.
+    #[test]
+    fn a_fresh_enable_stamps_started_only() {
+        let store = scratch_store("fresh");
+        stamp_collection_start(&store, false, DEC24).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+    }
+
+    /// Enabling again while auditing is on is not a gap.
+    #[test]
+    fn enabling_while_on_changes_nothing() {
+        let store = scratch_store("on");
+        stamp_collection_start(&store, false, DEC24).unwrap();
+        stamp_collection_start(&store, true, DEC27).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+    }
+
+    /// #85: an off/on cycle keeps the first start and records the resume.
+    #[test]
+    fn an_off_on_cycle_records_the_resume() {
+        let store = scratch_store("cycle");
+        stamp_collection_start(&store, false, DEC24).unwrap();
+        stamp_collection_start(&store, false, DEC27).unwrap();
+        assert_eq!(
+            store.get_meta("collection_started").unwrap().as_deref(),
+            Some(DEC24)
+        );
+        assert_eq!(
+            store.get_meta("collection_resumed").unwrap().as_deref(),
+            Some(DEC27)
+        );
+    }
+
+    /// A host whose audit policy the test switches, and which `enable`
+    /// switches on the way the real one does.
+    struct FakeHost {
+        on: std::cell::Cell<bool>,
+    }
+
+    impl CollectionHost for FakeHost {
+        fn query_audit_state(&self) -> Result<audit_control::AuditState> {
+            let on = self.on.get();
+            Ok(audit_control::AuditState {
+                success: on,
+                failure: on,
+            })
+        }
+        fn enable_auditing(&self) -> Result<()> {
+            self.on.set(true);
+            Ok(())
+        }
+        fn security_log_max_bytes(&self) -> Result<u64> {
+            Ok(u64::MAX)
+        }
+        fn set_security_log_max_bytes(&self, _bytes: u64) -> Result<()> {
+            Ok(())
+        }
+        fn newest_record_id(&self) -> Result<Option<u64>> {
+            Ok(Some(1))
+        }
+        fn enumerate_rules(&self) -> Result<Vec<crate::model::RuleInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn scratch_db(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fb-enable-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("t.db")
+    }
+
+    /// #85: the resume is judged on the audit state from before the enable
+    /// turned auditing on — reading it afterwards would see every enable as
+    /// continuous.
+    #[test]
+    fn enable_after_an_off_period_records_the_resume() {
+        let db = scratch_db("cycle");
+        let host = FakeHost {
+            on: std::cell::Cell::new(false),
+        };
+        enable_collection_on(&host, &db, &|_| {}).unwrap();
+        let store = Store::open(&db).unwrap();
+        let started = store.get_meta("collection_started").unwrap();
+        assert!(started.is_some());
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+
+        host.on.set(false); // Stop, --restore-audit or a GPO refresh
+        enable_collection_on(&host, &db, &|_| {}).unwrap();
+        assert_eq!(store.get_meta("collection_started").unwrap(), started);
+        assert!(store.get_meta("collection_resumed").unwrap().is_some());
+    }
+
+    /// Enabling while auditing is already on is not a resume.
+    #[test]
+    fn enable_while_on_records_no_resume() {
+        let db = scratch_db("on");
+        let host = FakeHost {
+            on: std::cell::Cell::new(false),
+        };
+        enable_collection_on(&host, &db, &|_| {}).unwrap();
+        enable_collection_on(&host, &db, &|_| {}).unwrap();
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.get_meta("collection_resumed").unwrap(), None);
+    }
 
     /// A failed profile read is an unknown stance with no rows — never a
     /// claimed block.

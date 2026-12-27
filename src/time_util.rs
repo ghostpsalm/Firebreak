@@ -57,6 +57,30 @@ pub fn since_with_age(iso: &str) -> String {
     format!("{stamp} ({age})")
 }
 
+/// "Thu Dec 24" — a day without the time, for naming older evidence.
+pub fn day(iso: &str) -> String {
+    match parse(iso) {
+        Some(then) => then.format("%a %b %-d").to_string(),
+        None => iso.to_string(),
+    }
+}
+
+/// The auditing-since header value. `resumed` is set when collection was
+/// switched back on after an off period: the gap means the first start is
+/// not continuous coverage, so the header names the current stretch and
+/// says the older evidence is held, rather than "Since" the first start.
+pub fn collecting_since(started: Option<&str>, resumed: Option<&str>) -> String {
+    match (resumed, started) {
+        (Some(resumed), Some(started)) => format!(
+            "Since {}; earlier evidence from {} kept",
+            since_with_age(resumed),
+            day(started)
+        ),
+        (Some(since), None) | (None, Some(since)) => format!("Since {}", since_with_age(since)),
+        (None, None) => "Since just now".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +96,20 @@ mod tests {
     fn hours_since_positive_for_past() {
         assert!(hours_since("2000-01-01T00:00:00Z").unwrap() > 0.0);
         assert!(hours_since("bad").is_none());
+    }
+
+    #[test]
+    fn collecting_since_names_a_gap() {
+        let started = "2026-12-24T13:10:00Z";
+        let resumed = "2026-12-27T09:00:00Z";
+        let s = collecting_since(Some(started), Some(resumed));
+        assert!(s.starts_with("Since Sun Dec 27, 09:00 ("), "{s}");
+        assert!(
+            s.ends_with("; earlier evidence from Thu Dec 24 kept"),
+            "{s}"
+        );
+        let s = collecting_since(Some(started), None);
+        assert!(s.starts_with("Since Thu Dec 24, 13:10 ("), "{s}");
+        assert_eq!(collecting_since(None, None), "Since just now");
     }
 }

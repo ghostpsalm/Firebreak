@@ -338,6 +338,7 @@ pub fn to_result(b: ReviewBundle) -> crate::pipeline::AnalysisResult {
             backend: b.manifest.backend.clone(),
             auditing_active: b.manifest.collecting,
             collection_started: None,
+            collection_resumed: None,
             last_ingest: Some(b.manifest.collected_at.clone()),
             events_processed: measured.max(0) as u64,
             unmatched_events: 0,
