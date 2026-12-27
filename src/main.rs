@@ -1346,8 +1346,13 @@ fn linux_report_text(
     // A never-matched rule that still has something listening behind it is a
     // different conversation from one with nothing there: the first may just
     // be waiting for its first connection.
-    let (idle, empty): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) =
+    let (idle, rest): (Vec<&&linux::RuleUsageRow>, Vec<&&linux::RuleUsageRow>) =
         unused.iter().partition(|r| !r.listening.is_empty());
+    // "Nothing listening" is only a finding for a rule with a port to check;
+    // for `iif lo` or an ICMP type it would be a claim about nothing (#73).
+    let (empty, unchecked): (Vec<&&linux::RuleUsageRow>, Vec<_>) = rest
+        .into_iter()
+        .partition(|r| listeners::listener_scoped(&r.rule));
     let _ = writeln!(
         out,
         "\n=== Never matched, nothing listening ({}) — strongest disable candidates ===",
@@ -1359,6 +1364,22 @@ fn linux_report_text(
             "  {}  [{} {}]",
             row.rule.display_name, row.rule.direction, row.rule.action
         );
+    }
+
+    if !unchecked.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, listener not checked ({}) ===",
+            unchecked.len()
+        );
+        let _ = writeln!(out, "{}", review::LISTENER_NOT_CHECKED);
+        for row in &unchecked {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                row.rule.display_name, row.rule.direction, row.rule.action
+            );
+        }
     }
 
     if !idle.is_empty() {
@@ -2023,6 +2044,53 @@ mod tests {
                     "\n=== Never matched, nothing listening (0) — strongest disable candidates ===\n",
                     "\n=== Matched (most first) ===\n",
                     "             4 packets  a\n",
+                )
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// #73: sshd listened on port 22 and `tcp dport 22 accept` was still
+        /// filed under "nothing listening", beside `iif lo accept`, which has
+        /// no port for anything to listen on. A port rule with a listener is
+        /// idle, not empty; a portless rule gets its own group.
+        #[test]
+        fn nothing_listening_holds_only_port_rules_with_no_listener() {
+            let (dir, sources) = ufw_sources("listeners", "DEFAULT_INPUT_POLICY=\"DROP\"\n");
+            let port_rule = |name: &str, port: &str| {
+                let mut r = row(name, "Allow", Some(0));
+                r.rule.protocol = Some("tcp".into());
+                r.rule.local_port = Some(port.into());
+                r
+            };
+            let mut ssh = port_rule("tcp dport 22 accept", "22");
+            ssh.listening = vec!["sshd:22".into()];
+            let report = Report {
+                rows: vec![
+                    ssh,
+                    port_rule("tcp dport 8080 accept", "8080"),
+                    row("iif \"lo\" accept", "Allow", Some(0)),
+                ],
+                note: None,
+                unmeasurable: vec![],
+            };
+
+            let text = crate::linux_report_text(Backend::Ufw, &report, &sources);
+
+            let start = text.find("\n=== Never matched").unwrap();
+            let end = text.find("\n=== Matched").unwrap();
+            assert_eq!(
+                &text[start..end],
+                concat!(
+                    "\n=== Never matched, nothing listening (1) — strongest disable candidates ===\n",
+                    "  tcp dport 8080 accept  [Inbound Allow]\n",
+                    "\n=== Never matched, listener not checked (1) ===\n",
+                    "(no port Firebreak can check — portless, a named set, or not TCP/UDP — so \
+                     listener presence says nothing here)\n",
+                    "  iif \"lo\" accept  [Inbound Allow]\n",
+                    "\n=== Never matched, but something is listening (1) ===\n",
+                    "(the port is open and a process is behind it — it may simply be idle)\n",
+                    "  tcp dport 22 accept  <- sshd:22\n",
                 )
             );
 

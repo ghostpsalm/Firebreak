@@ -4882,7 +4882,8 @@ fn disable_reason(r: &super::RuleRow) -> String {
         .first()
         .map(|f| format!(" · flagged: {}", f.title))
         .unwrap_or_default();
-    let listen = if r.listening.is_empty() {
+    // a portless rule has no socket to be missing (#73)
+    let listen = if r.listening.is_empty() && crate::listeners::listener_scoped(&r.rule) {
         " · not listening"
     } else {
         ""
@@ -4913,6 +4914,22 @@ mod escape_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #73: "not listening" describes a port rule with no socket behind it,
+    /// and nothing else — on a portless rule it is a claim about nothing.
+    #[test]
+    fn only_a_port_rule_is_described_as_not_listening() {
+        let port_rule = crate::ui::review_tests::row("Rule-A");
+        assert_eq!(
+            disable_reason(&port_rule),
+            "0 hits in the audit window · not listening"
+        );
+
+        let mut portless = crate::ui::review_tests::row("Rule-B");
+        portless.rule.protocol = None;
+        portless.rule.local_port = None;
+        assert_eq!(disable_reason(&portless), "0 hits in the audit window");
+    }
 
     /// #68: a review window greys the box but keeps the source host's
     /// saved state; a staged change cannot colour it there.

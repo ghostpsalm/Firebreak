@@ -78,6 +78,7 @@ impl NftRule {
     }
 
     pub fn to_rule_info(&self) -> crate::model::RuleInfo {
+        let (protocol, local_port) = port_scope(&self.expr);
         crate::model::RuleInfo {
             name: self.id(),
             display_name: if self.text.is_empty() {
@@ -93,8 +94,8 @@ impl NftRule {
             profile: "Any".into(),
             group: Some(format!("{} {}", self.table, self.chain)),
             program: None,
-            protocol: None,
-            local_port: None,
+            protocol,
+            local_port,
             remote_port: None,
             service: None,
             remote_address: None,
@@ -116,6 +117,95 @@ fn direction_of(chain: &str) -> String {
     } else {
         "Inbound".into()
     }
+}
+
+/// The protocol and destination ports a rule is scoped to, read from the
+/// kernel's own expression so the listener matcher and the Scope column see
+/// what the rule really admits: `tcp dport 22` is `("tcp", "22")`, a set is
+/// `"80,443"`, a range `"1000-2000"`.
+///
+/// Only one plain `dport` match with `==` or `in` is understood. Anything
+/// else — `!=`, a named `@set`, two dport matches, a service name, sctp —
+/// gives `(None, None)`: the rule is then "listener not checked" rather than
+/// "nothing listening", which is the safe side to be wrong on. For `th
+/// dport`, the protocol comes from a single-valued `meta l4proto` match;
+/// without one it is `None`, which the matcher reads as any.
+fn port_scope(expr: &Value) -> (Option<String>, Option<String>) {
+    let Some(items) = expr.as_array() else {
+        return (None, None);
+    };
+    let matches: Vec<&serde_json::Map<String, Value>> = items
+        .iter()
+        .filter_map(|i| i.get("match"))
+        .filter_map(Value::as_object)
+        .collect();
+    let dports: Vec<_> = matches
+        .iter()
+        .filter(|m| {
+            m.get("left")
+                .and_then(|l| l.get("payload"))
+                .and_then(|p| p.get("field"))
+                .and_then(Value::as_str)
+                == Some("dport")
+        })
+        .collect();
+    let [m] = dports.as_slice() else {
+        return (None, None);
+    };
+    if !matches!(m.get("op").and_then(Value::as_str), Some("==" | "in")) {
+        return (None, None);
+    }
+    let payload_proto = m
+        .get("left")
+        .and_then(|l| l.get("payload"))
+        .and_then(|p| p.get("protocol"))
+        .and_then(Value::as_str);
+    let protocol = match payload_proto {
+        Some(p @ ("tcp" | "udp")) => Some(p.to_string()),
+        Some("th") => {
+            let l4: Vec<_> = matches
+                .iter()
+                .filter(|m| {
+                    m.get("left")
+                        .and_then(|l| l.get("meta"))
+                        .and_then(|k| k.get("key"))
+                        .and_then(Value::as_str)
+                        == Some("l4proto")
+                        && m.get("op").and_then(Value::as_str) == Some("==")
+                })
+                .filter_map(|m| m.get("right").and_then(Value::as_str))
+                .collect();
+            match l4.as_slice() {
+                [p @ ("tcp" | "udp")] => Some(p.to_string()),
+                _ => None,
+            }
+        }
+        _ => return (None, None),
+    };
+    let Some(right) = m.get("right") else {
+        return (None, None);
+    };
+    let elements: Vec<&Value> = match right.get("set").and_then(Value::as_array) {
+        Some(set) => set.iter().collect(),
+        None => vec![right],
+    };
+    let mut parts = Vec::new();
+    for e in elements {
+        if let Some(port) = e.as_u64() {
+            parts.push(port.to_string());
+        } else if let Some([a, b]) = e.get("range").and_then(Value::as_array).map(Vec::as_slice) {
+            match (a.as_u64(), b.as_u64()) {
+                (Some(a), Some(b)) if a <= b => parts.push(format!("{a}-{b}")),
+                _ => return (None, None),
+            }
+        } else {
+            return (None, None);
+        }
+    }
+    if parts.is_empty() {
+        return (None, None);
+    }
+    (protocol, Some(parts.join(",")))
 }
 
 /// What the rule does with a packet it matches.
@@ -579,6 +669,117 @@ mod tests {
     pub(super) fn rules() -> Vec<NftRule> {
         let json: Value = serde_json::from_str(REAL_JSON).unwrap();
         parse_ruleset(&json, REAL_LISTING)
+    }
+
+    fn scope_of(expr: &str) -> (Option<String>, Option<String>) {
+        port_scope(&serde_json::from_str(expr).unwrap())
+    }
+
+    fn some(a: &str, b: &str) -> (Option<String>, Option<String>) {
+        (Some(a.into()), Some(b.into()))
+    }
+
+    #[test]
+    fn the_port_scope_is_read_from_the_kernels_expression() {
+        let rs = rules();
+        let info = |h: u64| rs.iter().find(|r| r.handle == h).unwrap().to_rule_info();
+        let scope = |h: u64| (info(h).protocol, info(h).local_port);
+        assert_eq!(scope(6), some("tcp", "22"));
+        assert_eq!(scope(8), some("tcp", "80,443"));
+        // the address match beside the port does not hide it
+        assert_eq!(scope(10), some("tcp", "5432"));
+        // counter-only: no port to speak of
+        assert_eq!(scope(11), (None, None));
+    }
+
+    #[test]
+    fn port_ranges_and_sets_of_ranges_are_written_out() {
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": {"range": [60000, 61000]}}}, {"accept": null}]"#
+            ),
+            some("udp", "60000-61000")
+        );
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "in", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [22, {"range": [8000, 8080]}]}}}, {"accept": null}]"#
+            ),
+            some("tcp", "22,8000-8080")
+        );
+    }
+
+    #[test]
+    fn a_transport_header_port_takes_its_protocol_from_l4proto() {
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "udp"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "th", "field": "dport"}}, "right": 53}}, {"accept": null}]"#
+            ),
+            some("udp", "53")
+        );
+        // `meta l4proto { tcp, udp } th dport 53`: either protocol
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": {"set": ["tcp", "udp"]}}}, {"match": {"op": "==", "left": {"payload": {"protocol": "th", "field": "dport"}}, "right": 53}}, {"accept": null}]"#
+            ),
+            (None, Some("53".into()))
+        );
+    }
+
+    #[test]
+    fn a_port_match_it_cannot_resolve_is_left_unscoped() {
+        // negated: admits every port but one
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "!=", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}}, {"accept": null}]"#
+            ),
+            (None, None)
+        );
+        // a named set lives elsewhere in the ruleset
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": "@allowed_ports"}}, {"accept": null}]"#
+            ),
+            (None, None)
+        );
+        // not TCP/UDP, so no socket list to check against
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"payload": {"protocol": "sctp", "field": "dport"}}, "right": 9899}}, {"accept": null}]"#
+            ),
+            (None, None)
+        );
+        // portless rules
+        assert_eq!(
+            scope_of(
+                r#"[{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}}, {"accept": null}]"#
+            ),
+            (None, None)
+        );
+    }
+
+    /// The defect in #73: sshd listened on `0.0.0.0:22` and `[::]:22`, and
+    /// the `tcp dport 22` rule was still filed under "nothing listening"
+    /// because its `RuleInfo` claimed no port.
+    #[test]
+    fn an_ssh_rule_finds_sshd_listening_on_any_address() {
+        let rs = rules();
+        let ssh = rs.iter().find(|r| r.handle == 6).unwrap().to_rule_info();
+        assert!(crate::listeners::listener_scoped(&ssh));
+        for addr in ["0.0.0.0", "::", "10.0.0.5"] {
+            let ls = vec![crate::listeners::Listener {
+                proto: "TCP".into(),
+                local_address: addr.into(),
+                local_port: 22,
+                pid: 812,
+                process_name: "sshd".into(),
+                process_path: "/usr/sbin/sshd".into(),
+            }];
+            assert_eq!(
+                crate::listeners::listeners_for_rule(&ssh, &ls),
+                vec!["sshd:22"],
+                "listener on {addr}"
+            );
+        }
     }
 
     #[test]

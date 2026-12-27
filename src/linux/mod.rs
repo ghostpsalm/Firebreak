@@ -635,4 +635,94 @@ mod tests {
             .map(|c| c.total());
         assert_eq!(unknown, None, "a rule never counted stays unknown");
     }
+
+    /// #73 end to end, on the issue's own ruleset: the kernel's JSON for
+    /// `tcp dport 22 accept comment "ssh"` with sshd listening on every
+    /// address, through the same `to_rule_info` → `listeners_for_rule` step
+    /// `analyze_nftables` takes, into the `--no-ui` report. The SSH rule is
+    /// idle, never "nothing listening"; `iif lo` and a `!=` match have no
+    /// port Firebreak can check and get their own group.
+    #[test]
+    fn an_nftables_ssh_rule_with_sshd_listening_is_not_reported_as_nothing_listening() {
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"nftables": [
+              {"table": {"family": "inet", "name": "filter", "handle": 1}},
+              {"chain": {"family": "inet", "table": "filter", "name": "input", "handle": 1,
+                         "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
+              {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 4,
+                "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+              {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 5,
+                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}],
+                "comment": "ssh"}},
+              {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 6,
+                "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8080}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}},
+              {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 7,
+                "expr": [{"match": {"op": "!=", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                         {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}
+            ]}"#,
+        )
+        .unwrap();
+        let listing = "table inet filter { # handle 1
+	chain input { # handle 1
+		type filter hook input priority filter; policy drop;
+		iif \"lo\" counter packets 0 bytes 0 accept # handle 4
+		tcp dport 22 counter packets 0 bytes 0 accept comment \"ssh\" # handle 5
+		tcp dport 8080 counter packets 0 bytes 0 accept # handle 6
+		tcp dport != 22 counter packets 0 bytes 0 accept # handle 7
+	}
+}";
+        let sshd = |addr: &str| crate::listeners::Listener {
+            proto: "TCP".into(),
+            local_address: addr.into(),
+            local_port: 22,
+            pid: 812,
+            process_name: "sshd".into(),
+            process_path: "/usr/sbin/sshd".into(),
+        };
+        let live = vec![sshd("0.0.0.0"), sshd("::"), sshd("10.0.0.5")];
+        let report = Report {
+            rows: nftables::parse_ruleset(&json, listing)
+                .iter()
+                .map(|rule| {
+                    let info = rule.to_rule_info();
+                    RuleUsageRow {
+                        listening: crate::listeners::listeners_for_rule(&info, &live),
+                        rule: info,
+                        hits: rule.counter,
+                    }
+                })
+                .collect(),
+            note: None,
+            unmeasurable: vec![],
+        };
+
+        let text = crate::linux_report_text(
+            Backend::Nftables,
+            &report,
+            &default_policy::Sources {
+                ufw_defaults: vec![],
+            },
+        );
+
+        let start = text.find("\n=== Never matched").unwrap();
+        let end = text.find("\n=== Matched").unwrap();
+        assert_eq!(
+            &text[start..end],
+            concat!(
+                "\n=== Never matched, nothing listening (1) — strongest disable candidates ===\n",
+                "  tcp dport 8080 accept  [Inbound Allow]\n",
+                "\n=== Never matched, listener not checked (2) ===\n",
+                "(no port Firebreak can check — portless, a named set, or not TCP/UDP — so \
+                 listener presence says nothing here)\n",
+                "  iif \"lo\" accept  [Inbound Allow]\n",
+                "  tcp dport != 22 accept  [Inbound Allow]\n",
+                "\n=== Never matched, but something is listening (1) ===\n",
+                "(the port is open and a process is behind it — it may simply be idle)\n",
+                "  tcp dport 22 accept comment \"ssh\"  <- sshd:22\n",
+            )
+        );
+    }
 }

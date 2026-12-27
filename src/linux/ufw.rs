@@ -941,4 +941,41 @@ num      pkts      bytes target     prot opt in     out     source              
         assert_eq!(p.rules[0].direction, "in");
         assert_eq!(p.rules[0].chain, "ufw-user-input");
     }
+
+    /// #73, ufw's side of the shared matcher: a colon range is a real port
+    /// scope with a listener inside it, and `allow from` has no port for a
+    /// listener to be missing from.
+    #[test]
+    fn colon_ranges_find_listeners_and_portless_rules_are_not_listener_scoped() {
+        let text = "### RULES ###
+
+### tuple ### allow tcp 6000:6007 0.0.0.0/0 any 0.0.0.0/0 in
+-A ufw-user-input -p tcp -m multiport --dports 6000:6007 -j ACCEPT
+
+### tuple ### allow any any 0.0.0.0/0 any 10.0.0.0/8 in
+-A ufw-user-input -s 10.0.0.0/8 -j ACCEPT
+
+### END RULES ###
+";
+        let p = parse_user_rules(text, Family::V4);
+        assert!(p.unreadable.is_empty(), "{:?}", p.unreadable);
+        let x11 = p.rules[0].to_rule_info();
+        let from_lan = p.rules[1].to_rule_info();
+        let live = vec![crate::listeners::Listener {
+            proto: "TCP".into(),
+            local_address: "0.0.0.0".into(),
+            local_port: 6001,
+            pid: 900,
+            process_name: "Xorg".into(),
+            process_path: "/usr/bin/Xorg".into(),
+        }];
+
+        assert!(crate::listeners::listener_scoped(&x11));
+        assert_eq!(
+            crate::listeners::listeners_for_rule(&x11, &live),
+            vec!["Xorg:6001"]
+        );
+        assert!(!crate::listeners::listener_scoped(&from_lan));
+        assert!(crate::listeners::listeners_for_rule(&from_lan, &live).is_empty());
+    }
 }

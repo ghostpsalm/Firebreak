@@ -352,49 +352,92 @@ pub fn to_result(b: ReviewBundle) -> crate::pipeline::AnalysisResult {
 /// The same audit as a text report, for a host with no display — a server
 /// being reviewed over SSH, or a headless CI check.
 pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
-    outln!("Reviewing: {source}");
-    outln!("Read-only — this describes another machine's firewall.\n");
+    out!("{}", report_text(result, source));
+}
+
+/// As [`print_report`], rendered to a string so the whole report can be
+/// asserted on.
+fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Reviewing: {source}");
+    let _ = writeln!(
+        out,
+        "Read-only — this describes another machine's firewall.\n"
+    );
 
     let rows = &result.rows;
-    let (idle, empty): (Vec<_>, Vec<_>) = rows
+    let (idle, rest): (Vec<_>, Vec<_>) = rows
         .iter()
         .filter(|r| r.hits_known && r.total_hits() == 0)
         .partition(|r| !r.listening.is_empty());
+    // "Nothing listening" is only a finding for a rule with a port to check;
+    // for a portless one it would be a claim about nothing (#73).
+    let (empty, unchecked): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|r| crate::listeners::listener_scoped(&r.rule));
 
-    outln!(
+    let _ = writeln!(
+        out,
         "=== Never matched, nothing listening ({}) — strongest disable candidates ===",
         empty.len()
     );
     for r in &empty {
-        outln!(
+        let _ = writeln!(
+            out,
             "  {}  [{} {}]",
-            r.rule.display_name,
-            r.rule.direction,
-            r.rule.action
+            r.rule.display_name, r.rule.direction, r.rule.action
         );
     }
 
+    if !unchecked.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n=== Never matched, listener not checked ({}) ===",
+            unchecked.len()
+        );
+        let _ = writeln!(out, "{LISTENER_NOT_CHECKED}");
+        for r in &unchecked {
+            let _ = writeln!(
+                out,
+                "  {}  [{} {}]",
+                r.rule.display_name, r.rule.direction, r.rule.action
+            );
+        }
+    }
+
     if !idle.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Never matched, but something was listening ({}) ===",
             idle.len()
         );
-        outln!("(open at collection time — the port may simply have been idle)");
+        let _ = writeln!(
+            out,
+            "(open at collection time — the port may simply have been idle)"
+        );
         for r in &idle {
-            outln!("  {}  <- {}", r.rule.display_name, r.listening.join(", "));
+            let _ = writeln!(
+                out,
+                "  {}  <- {}",
+                r.rule.display_name,
+                r.listening.join(", ")
+            );
         }
     }
 
     let mut matched: Vec<_> = rows.iter().filter(|r| r.total_hits() > 0).collect();
     matched.sort_by_key(|r| std::cmp::Reverse(r.total_hits()));
-    outln!("\n=== Matched (most first) ===");
+    let _ = writeln!(out, "\n=== Matched (most first) ===");
     for r in matched {
         let listening = if r.listening.is_empty() {
             String::new()
         } else {
             format!("  <- {}", r.listening.join(", "))
         };
-        outln!(
+        let _ = writeln!(
+            out,
             "  {:>12}  {}{listening}",
             format!("{} packets", r.total_hits()),
             r.rule.display_name
@@ -406,22 +449,29 @@ pub fn print_report(result: &crate::pipeline::AnalysisResult, source: &str) {
     // rule nobody ever measured.
     let unknown: Vec<_> = rows.iter().filter(|r| !r.hits_known).collect();
     if !unknown.is_empty() || !result.unmatched.is_empty() {
-        outln!(
+        let _ = writeln!(
+            out,
             "\n=== Not measurable ({}) — active, not unused ===",
             unknown.len() + result.unmatched.len()
         );
         for r in unknown {
-            outln!("  {}", r.rule.display_name);
+            let _ = writeln!(out, "  {}", r.rule.display_name);
         }
         for u in &result.unmatched {
-            outln!("  {}", u.filter_name);
+            let _ = writeln!(out, "  {}", u.filter_name);
         }
     }
 
     if !result.ctx.note.is_empty() {
-        outln!("\nNote: {}", result.ctx.note);
+        let _ = writeln!(out, "\nNote: {}", result.ctx.note);
     }
+    out
 }
+
+/// The explanation under the "listener not checked" heading, shared with
+/// the live Linux report so the two cannot word it differently.
+pub(crate) const LISTENER_NOT_CHECKED: &str = "(no port Firebreak can check — portless, a named \
+     set, or not TCP/UDP — so listener presence says nothing here)";
 
 #[cfg(test)]
 mod tests {
@@ -510,6 +560,50 @@ mod tests {
         assert!(
             !row.target_scopes.is_active("SomewhereElse"),
             "the reviewing host's own scopes must not attach to another machine's rule"
+        );
+    }
+
+    /// #73, the review side: a portless rule never measured is not "nothing
+    /// listening" — that includes every nftables rule from a bundle written
+    /// before rules carried their port — and a port rule with something
+    /// behind it is idle.
+    #[test]
+    fn the_review_report_keeps_portless_rules_out_of_nothing_listening() {
+        let mut b = bundle();
+        let mut lo = rule("iif lo accept", "Home");
+        lo.protocol = None;
+        lo.local_port = None;
+        b.rules = vec![rule("ssh", "Home"), rule("unused", "Home"), lo];
+        b.totals = ["ssh", "unused", "iif lo accept"]
+            .iter()
+            .map(|id| RuleTotals {
+                rule_id: (*id).into(),
+                hits: Some(0),
+                listening: if *id == "ssh" {
+                    vec!["sshd:22".into()]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+
+        let text = report_text(&to_result(b), "b.zip");
+
+        let start = text.find("=== Never matched").unwrap();
+        let end = text.find("\n=== Matched").unwrap();
+        assert_eq!(
+            &text[start..end],
+            concat!(
+                "=== Never matched, nothing listening (1) — strongest disable candidates ===\n",
+                "  unused  [Inbound Allow]\n",
+                "\n=== Never matched, listener not checked (1) ===\n",
+                "(no port Firebreak can check — portless, a named set, or not TCP/UDP — so \
+                 listener presence says nothing here)\n",
+                "  iif lo accept  [Inbound Allow]\n",
+                "\n=== Never matched, but something was listening (1) ===\n",
+                "(open at collection time — the port may simply have been idle)\n",
+                "  ssh  <- sshd:22\n",
+            )
         );
     }
 
