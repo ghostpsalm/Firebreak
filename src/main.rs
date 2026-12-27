@@ -2416,6 +2416,7 @@ mod tests {
         let (dir, mut args) = windows_bundle_args("review", "review");
         // never open the #68 notice window under a test runner
         args.no_ui = true;
+        let local = args.review.clone().unwrap().display().to_string();
 
         let err = super::run_with(args).expect_err("a Windows bundle cannot be replayed here");
         let msg = err.to_string();
@@ -2423,7 +2424,11 @@ mod tests {
         assert_eq!(err.chain().count(), 1, "no context under it: {err:?}");
         assert!(!msg.contains('\n'), "{msg}");
         assert!(msg.contains("Windows audit bundle from WIN-PC"), "{msg}");
-        assert!(msg.contains("open it with Firebreak on Windows"), "{msg}");
+        assert!(msg.contains("run firebreak --review <path>"), "{msg}");
+        // this host's path names the refused file, never the command to run
+        // on the Windows machine (#84)
+        assert!(!msg.contains("firebreak review "), "{msg}");
+        assert_eq!(msg.matches(local.as_str()).count(), 1, "{msg}");
         assert!(!msg.contains("backend"), "{msg}");
     }
 

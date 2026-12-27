@@ -257,6 +257,8 @@ pub fn detect(zip_path: &Path) -> Result<BundleKind> {
 /// Why a Windows bundle cannot be opened here, as one line. Its evidence is
 /// a Security log, and replaying that needs the Windows event API — so the
 /// honest answer names the platform that can, rather than a parse error.
+/// The suggested command says `<path>`, not this path: where the bundle
+/// lands on the Windows machine is not something this host can know (#84).
 #[cfg(any(not(windows), test))]
 pub fn windows_bundle_refusal(zip_path: &Path, m: &crate::collect::Manifest) -> String {
     // The hostname came from another machine's file; a newline in it must
@@ -269,7 +271,8 @@ pub fn windows_bundle_refusal(zip_path: &Path, m: &crate::collect::Manifest) -> 
     let path = one_line(&zip_path.display().to_string());
     format!(
         "{path} is a Windows audit bundle from {}: replaying its Security log needs the \
-         Windows event API, so open it with Firebreak on Windows (firebreak review {path})",
+         Windows event API, so copy it to a Windows machine and run \
+         firebreak --review <path> there",
         one_line(&m.hostname)
     )
 }
@@ -895,11 +898,15 @@ mod tests {
             firebreak_version: "0.7.90".into(),
             collector: "exe".into(),
         };
-        let msg = windows_bundle_refusal(Path::new("b.zip"), &m);
+        let msg = windows_bundle_refusal(Path::new("/tmp/fb-bundle"), &m);
         assert!(!msg.contains('\n'), "{msg}");
         assert!(msg.contains("WIN PC"), "{msg}");
-        assert!(msg.contains("on Windows"), "{msg}");
-        assert!(msg.contains("firebreak review b.zip"), "{msg}");
+        assert!(msg.contains("Windows machine"), "{msg}");
+        // the flag spelling, with a placeholder: this host's path means
+        // nothing on the Windows machine (#84)
+        assert!(msg.contains("firebreak --review <path>"), "{msg}");
+        assert!(!msg.contains("firebreak review "), "{msg}");
+        assert_eq!(msg.matches("/tmp/fb-bundle").count(), 1, "{msg}");
     }
 
     #[test]
