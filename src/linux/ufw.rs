@@ -104,6 +104,11 @@ pub struct UfwRule {
     /// in / out / fwd
     pub direction: String,
     pub iface: Option<String>,
+    /// Logging suffix on the action: `log` or `log-all`. ufw matches on it
+    /// when deleting, so dropping it would rebuild a different rule.
+    pub log: Option<String>,
+    /// Source application profile — the tuple's second app field.
+    pub src_app: Option<String>,
     pub comment: Option<String>,
     pub chain: String,
     pub entries: Vec<Entry>,
@@ -274,13 +279,19 @@ fn parse_tuple(spec: &str, family: Family) -> Option<UfwRule> {
     // Whatever is left past the six fixed fields must be the app-profile
     // pair. Anything else is a shape this parser does not understand, and
     // guessing would silently mis-describe a live rule.
-    let dapp = match tokens.len() {
-        6 => None,
-        8 => Some(tokens[6]).filter(|t| *t != "-"),
+    let (dapp, sapp) = match tokens.len() {
+        6 => (None, None),
+        8 => (
+            Some(tokens[6]).filter(|t| *t != "-"),
+            Some(tokens[7]).filter(|t| *t != "-"),
+        ),
         _ => return None,
     };
 
-    let action = tokens[0].split('_').next().unwrap_or(tokens[0]).to_string();
+    let (action, log) = match tokens[0].split_once('_') {
+        Some((a, l)) => (a.to_string(), Some(l.to_string())),
+        None => (tokens[0].to_string(), None),
+    };
     if !matches!(action.as_str(), "allow" | "deny" | "reject" | "limit") {
         return None;
     }
@@ -303,9 +314,11 @@ fn parse_tuple(spec: &str, family: Family) -> Option<UfwRule> {
         sport: any(tokens[4]),
         src: tokens[5].to_string(),
         app: dapp.map(str::to_string),
+        src_app: sapp.map(str::to_string),
         chain: family.chain_for(&direction).to_string(),
         direction,
         iface,
+        log,
         comment,
         entries: Vec::new(),
     })
@@ -529,6 +542,45 @@ pub fn read_rules() -> Result<ParsedRules> {
     }
     if all.rules.is_empty() && all.unreadable.is_empty() {
         bail!("no ufw rules found (looked in {})", looked_in.join(", "));
+    }
+    Ok(all)
+}
+
+/// Every `### tuple ###` payload in a rules file, readable or not.
+///
+/// This is the whole of what ufw has recorded, including the lines
+/// [`parse_user_rules`] cannot turn into a rule (`route:` rules, tuples with
+/// no generated entry). Comparing it before and after a delete is what shows
+/// whether anything other than the target went.
+pub fn tuples(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("### tuple ### "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every tuple in both rules files, by family. Unlike [`read_rules`] an
+/// empty ruleset is an answer, not an error: deleting the last rule leaves
+/// exactly that.
+pub fn read_tuples() -> Result<Vec<(Family, String)>> {
+    let mut all = Vec::new();
+    let mut found = false;
+    for family in [Family::V4, Family::V6] {
+        let Some(path) = family
+            .rules_files()
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.exists())
+        else {
+            continue;
+        };
+        found = true;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        all.extend(tuples(&text).into_iter().map(|t| (family, t)));
+    }
+    if !found {
+        bail!("could not find ufw's rule files");
     }
     Ok(all)
 }
@@ -889,6 +941,64 @@ num      pkts      bytes target     prot opt in     out     source              
         let p = parse_user_rules(text, Family::V4);
         assert_eq!(p.rules[0].action, "deny");
         assert_eq!(p.rules[0].to_rule_info().action, "Block");
+    }
+
+    #[test]
+    fn the_logging_suffix_is_kept_alongside_the_base_action() {
+        let text = "### RULES ###\n\
+                    ### tuple ### allow_log tcp 9090 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    -A ufw-user-input -p tcp --dport 9090 -j ACCEPT\n\
+                    ### tuple ### deny_log-all any 25 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    -A ufw-user-input -p tcp --dport 25 -j DROP\n\
+                    ### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    -A ufw-user-input -p tcp --dport 80 -j ACCEPT\n\
+                    ### END RULES ###\n";
+        let p = parse_user_rules(text, Family::V4);
+        assert_eq!(p.rules[0].action, "allow");
+        assert_eq!(p.rules[0].log.as_deref(), Some("log"));
+        assert_eq!(p.rules[1].log.as_deref(), Some("log-all"));
+        assert_eq!(p.rules[2].log, None);
+    }
+
+    #[test]
+    fn a_source_app_profile_is_kept() {
+        let text = "### RULES ###\n\
+                    ### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 SSH OpenSSH in\n\
+                    -A ufw-user-input -p tcp --dport 22 -j ACCEPT\n\
+                    ### END RULES ###\n";
+        let p = parse_user_rules(text, Family::V4);
+        assert_eq!(p.rules[0].app.as_deref(), Some("SSH"));
+        assert_eq!(p.rules[0].src_app.as_deref(), Some("OpenSSH"));
+        let fedora = parse_user_rules(FEDORA_USER_RULES, Family::V4);
+        assert_eq!(fedora.rules[0].src_app, None, "'-' is no profile");
+    }
+
+    #[test]
+    fn tuples_lists_every_rule_including_the_ones_that_do_not_parse() {
+        let text = "### RULES ###\n\
+                    ### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    -A ufw-user-input -p tcp --dport 80 -j ACCEPT\n\
+                    ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0!out_eth1\n\
+                    -A ufw-user-forward -i eth0 -o eth1 -p tcp --dport 80 -j ACCEPT\n\
+                    ### tuple ### allow tcp 99 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    ### tuple ### nonsense\n\
+                    ### END RULES ###\n";
+        assert_eq!(
+            tuples(text),
+            vec![
+                "allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in",
+                "route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0!out_eth1",
+                "allow tcp 99 0.0.0.0/0 any 0.0.0.0/0 in",
+                "nonsense",
+            ]
+        );
+        // and the ids line up with what the parser reports
+        let p = parse_user_rules(REAL_USER_RULES, Family::V4);
+        let ts = tuples(REAL_USER_RULES);
+        assert_eq!(
+            p.rules.iter().map(|r| r.tuple.clone()).collect::<Vec<_>>(),
+            ts
+        );
     }
 
     #[test]

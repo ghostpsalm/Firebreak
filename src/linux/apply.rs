@@ -21,16 +21,19 @@
 //!  * **Back up first.** Every backend can produce a restorable snapshot of
 //!    its whole configuration, and Apply writes one before touching anything.
 //!  * **Verify, don't trust.** After a change, the rule set is re-read and
-//!    checked to be exactly what was intended — the target gone, everything
-//!    else untouched. A reconstruction bug that removed the wrong rule would
-//!    otherwise be silent.
+//!    checked: the target gone, and for ufw, which deletes by a
+//!    reconstructed specification, everything else untouched. A
+//!    reconstruction bug that removed the wrong rule would otherwise be
+//!    silent.
 //!
 //! Nothing here goes through a shell. Arguments are passed as argv and every
 //! value that reaches one is validated first.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::ufw::Family;
 use super::Backend;
 
 /// Whether switching a rule off can be undone by switching it back on.
@@ -203,56 +206,143 @@ pub fn firewalld_add_args(t: &FirewalldTarget, zone: &str) -> Option<Vec<String>
 /// Rebuild the `ufw delete …` arguments for a parsed tuple.
 ///
 /// ufw deletes by rule *specification*, so the spec has to be reconstructed
-/// from the tuple — which is why the caller verifies afterwards that the rule
-/// actually went.
+/// from the tuple, and every field ufw stores has to be in it: a narrow rule
+/// rebuilt without its interface, destination, source port or log setting is
+/// the general rule for the same port, and ufw deletes that one instead. A
+/// field this cannot express is refused, with the reason, rather than
+/// dropped. The grammar follows ufw's own:
 ///
-/// The `to any` clause is not optional padding: without a `to` or `from`,
-/// ufw refuses the command outright ("Need 'to' or 'from' clause"), which
-/// only shows up against a real ufw. Verified on Fedora 44 / ufw 0.36.2.
+/// `action [in|out [on IF]] [log|log-all] [from SRC [port SP]] to DST|any
+///  [port DP] [proto P]`
+///
+/// Interface, destination, source port and `log` were each checked against a
+/// real ufw 0.36.2 (#90), as was the plain app-profile form.
+///
+/// The `to` clause is not optional padding: without a `to` or `from`, ufw
+/// refuses the command outright ("Need 'to' or 'from' clause"), which only
+/// shows up against a real ufw. Verified on Fedora 44 / ufw 0.36.2.
 ///
 /// Note that ufw deletes a rule's v4 and v6 forms together when the rule was
 /// created without a family constraint, so removing one listed row can clear
-/// its twin. Both are genuinely gone; nothing else is touched.
-pub fn ufw_delete_args(rule: &super::ufw::UfwRule) -> Option<Vec<String>> {
+/// its twin. [`verify_absent`] allows that and nothing else.
+pub fn ufw_delete_args(rule: &super::ufw::UfwRule) -> Result<Vec<String>, String> {
     let mut args = vec![
         "--force".to_string(),
         "delete".to_string(),
         rule.action.clone(),
     ];
-    if rule.direction == "out" {
-        args.push("out".into());
+    match (rule.direction.as_str(), &rule.iface) {
+        ("in", None) => {}
+        ("out", None) => args.push("out".into()),
+        (dir @ ("in" | "out"), Some(iface)) => {
+            if !is_safe_token(iface) {
+                return Err(format!("its interface '{iface}' is not a plain name"));
+            }
+            args.extend([dir.to_string(), "on".into(), iface.clone()]);
+        }
+        (dir, _) => {
+            return Err(format!(
+                "it is a '{dir}' (forwarding) rule, which this cannot rebuild"
+            ))
+        }
     }
-    // An app-profile rule is named by its profile, not its ports.
+    if let Some(sapp) = &rule.src_app {
+        return Err(format!(
+            "it names a source app profile ('{sapp}'), which this cannot rebuild"
+        ));
+    }
+    // An app-profile rule is named by its profile, not its ports. Only the
+    // bare form has been checked against ufw; with any other condition the
+    // grammar is a guess, and a guess here deletes rules.
     if let Some(app) = &rule.app {
         if !is_safe_token(app) {
-            return None;
+            return Err(format!("its app profile '{app}' is not a plain name"));
+        }
+        let extra = [
+            (rule.iface.is_some(), "an interface"),
+            (rule.log.is_some(), "a log setting"),
+            (!is_any_address(&rule.src), "a source address"),
+            (!is_any_address(&rule.dst), "a destination address"),
+            (rule.sport.is_some(), "a source port"),
+        ];
+        if let Some((_, what)) = extra.iter().find(|(has, _)| *has) {
+            return Err(format!(
+                "it is an app-profile rule with {what} as well, which this cannot rebuild"
+            ));
         }
         args.push(app.clone());
-        return Some(args);
+        return Ok(args);
     }
-    let port = rule.dport.as_deref()?;
-    if !is_safe_token(port) {
-        return None;
+    match rule.log.as_deref() {
+        None => {}
+        Some(log @ ("log" | "log-all")) => args.push(log.to_string()),
+        Some(other) => return Err(format!("its log setting '{other}' is not one ufw names")),
     }
-    if rule.src != "0.0.0.0/0" && rule.src != "::/0" {
-        if !is_safe_token(&rule.src) {
-            return None;
-        }
+    let port = rule
+        .dport
+        .as_deref()
+        .ok_or("it has no destination port to name it by")?;
+    let port = ufw_port("destination", port)?;
+    let src = ufw_address("source", &rule.src)?;
+    let sport = rule
+        .sport
+        .as_deref()
+        .map(|p| ufw_port("source", p))
+        .transpose()?;
+    if src.is_some() || sport.is_some() {
         args.push("from".into());
-        args.push(rule.src.clone());
+        args.push(src.unwrap_or_else(|| "any".into()));
+        if let Some(sport) = sport {
+            args.push("port".into());
+            args.push(sport);
+        }
     }
     args.push("to".into());
-    args.push("any".into());
+    args.push(ufw_address("destination", &rule.dst)?.unwrap_or_else(|| "any".into()));
     args.push("port".into());
-    args.push(port.to_string());
+    args.push(port);
     if let Some(proto) = &rule.proto {
         if !matches!(proto.as_str(), "tcp" | "udp") {
-            return None;
+            return Err(format!("its protocol '{proto}' is not tcp or udp"));
         }
         args.push("proto".into());
         args.push(proto.clone());
     }
-    Some(args)
+    Ok(args)
+}
+
+fn is_any_address(addr: &str) -> bool {
+    matches!(addr, "0.0.0.0/0" | "::/0" | "any")
+}
+
+/// An address for a ufw command line, or `None` for "any".
+fn ufw_address(field: &str, addr: &str) -> Result<Option<String>, String> {
+    if is_any_address(addr) {
+        return Ok(None);
+    }
+    if addr.contains(':') {
+        return Err(format!(
+            "its {field} address {addr} is IPv6, which this does not put on a ufw command line"
+        ));
+    }
+    if !is_safe_token(addr) {
+        return Err(format!(
+            "its {field} address '{addr}' is not a plain address"
+        ));
+    }
+    Ok(Some(addr.to_string()))
+}
+
+fn ufw_port(field: &str, port: &str) -> Result<String, String> {
+    if port.contains([':', ',']) {
+        return Err(format!(
+            "its {field} port {port} is a range or list, which this does not put on a ufw command line"
+        ));
+    }
+    if !is_safe_token(port) {
+        return Err(format!("its {field} port '{port}' is not a plain port"));
+    }
+    Ok(port.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -291,14 +381,16 @@ pub fn disable(backend: Backend, rule_id: &str) -> Result<()> {
                 .with_context(|| format!("unsafe firewalld rule id: {rule_id}"))?;
             run_owned("firewall-cmd", &args)?;
             run("firewall-cmd", &["--reload"])?;
-            verify_absent(backend, rule_id)
+            verify_id_gone(backend, rule_id)
         }
         Backend::Ufw => {
             let rule = find_ufw_rule(rule_id)?;
-            let args =
-                ufw_delete_args(&rule).context("could not express this ufw rule as a delete")?;
+            let args = ufw_delete_args(&rule)
+                .map_err(|why| anyhow!("could not express this ufw rule as a delete: {why}"))?;
+            let before = super::ufw::read_tuples()?;
             run_owned("ufw", &args)?;
-            verify_absent(backend, rule_id)
+            let after = super::ufw::read_tuples()?;
+            verify_absent(&before, &after, (rule.family, &rule.tuple))
         }
         Backend::Nftables => {
             let rule = super::nftables::read_rules()?
@@ -317,7 +409,7 @@ pub fn disable(backend: Backend, rule_id: &str) -> Result<()> {
                     &rule.handle.to_string(),
                 ],
             )?;
-            verify_absent(backend, rule_id)
+            verify_id_gone(backend, rule_id)
         }
     }
 }
@@ -361,18 +453,109 @@ fn find_ufw_rule(rule_id: &str) -> Result<super::ufw::UfwRule> {
         .with_context(|| format!("rule no longer present: {rule_id}"))
 }
 
-/// Confirm the rule is gone — and that it is the *only* thing that went.
+/// Confirm the rule id is gone.
 ///
-/// ufw deletes by a reconstructed specification, so a reconstruction bug
-/// could match a different rule. Checking that exactly one rule disappeared,
-/// and that it was this one, is what turns that from a silent hazard into a
-/// loud failure.
-fn verify_absent(backend: Backend, rule_id: &str) -> Result<()> {
+/// firewalld and nftables delete by exact name or handle, so this checks the
+/// target and nothing more. ufw deletes by a reconstructed specification and
+/// gets the stronger [`verify_absent`] instead.
+fn verify_id_gone(backend: Backend, rule_id: &str) -> Result<()> {
     let remaining = current_ids(backend)?;
     if remaining.iter().any(|id| id == rule_id) {
-        bail!("the rule is still present after the change — nothing was removed");
+        bail!("the rule is still present after the change");
     }
     Ok(())
+}
+
+/// Confirm a ufw delete removed the target — and that nothing else went.
+///
+/// ufw deletes by a reconstructed specification, so a reconstruction bug
+/// could match a different rule. Comparing every tuple before and after,
+/// unreadable ones included, is what turns that from a silent hazard into a
+/// loud failure. The one extra removal allowed is the target's other-family
+/// twin, which ufw clears together with it when the rule names no address.
+fn verify_absent(
+    before: &[(Family, String)],
+    after: &[(Family, String)],
+    target: (Family, &str),
+) -> Result<()> {
+    let mut removed: BTreeMap<(Family, &str), usize> = BTreeMap::new();
+    for (f, t) in before {
+        *removed.entry((*f, t.as_str())).or_insert(0) += 1;
+    }
+    let mut added: Vec<(Family, &str)> = Vec::new();
+    for (f, t) in after {
+        match removed.get_mut(&(*f, t.as_str())) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => added.push((*f, t.as_str())),
+        }
+    }
+    let removed: Vec<(Family, &str)> = removed
+        .into_iter()
+        .flat_map(|(k, n)| std::iter::repeat_n(k, n))
+        .collect();
+
+    let twin = ufw_twin(target);
+    let target_went = removed.contains(&target);
+    let only_expected = removed
+        .iter()
+        .all(|r| *r == target || Some(*r) == twin.as_ref().map(|(f, t)| (*f, t.as_str())));
+    if target_went && only_expected && removed.len() <= 2 && added.is_empty() {
+        return Ok(());
+    }
+
+    let list = |rules: &[(Family, &str)]| {
+        rules
+            .iter()
+            .map(|(f, t)| format!("{}: {t}", f.tag()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let strangers: Vec<(Family, &str)> = removed.iter().copied().filter(|r| *r != target).collect();
+    let mut msg = if removed.is_empty() {
+        "the rule is still present after the change — nothing was removed".to_string()
+    } else if !target_went {
+        format!(
+            "the rule is still present, and ufw removed a different rule instead: {}",
+            list(&strangers)
+        )
+    } else if strangers.is_empty() {
+        "the rule was removed".to_string()
+    } else {
+        format!("the rule was removed, but so was: {}", list(&strangers))
+    };
+    if !added.is_empty() {
+        msg.push_str(&format!("; ufw also added: {}", list(&added)));
+    }
+    if !strangers.is_empty() || !added.is_empty() {
+        msg.push_str(" — restore from the backup Firebreak wrote before the change");
+    }
+    bail!(msg)
+}
+
+/// The other-family form ufw writes alongside a rule that names no address:
+/// the same tuple with `0.0.0.0/0` and `::/0` swapped. A rule with a source
+/// or destination address belongs to one family only and has no twin.
+fn ufw_twin((family, tuple): (Family, &str)) -> Option<(Family, String)> {
+    let tokens: Vec<&str> = tuple.split_whitespace().collect();
+    let any = |i: usize| tokens.get(i).is_some_and(|t| is_any_address(t));
+    // tuple fields: action proto dport dst sport src …
+    if !any(3) || !any(5) {
+        return None;
+    }
+    let swapped = tokens
+        .iter()
+        .map(|t| match *t {
+            "0.0.0.0/0" => "::/0",
+            "::/0" => "0.0.0.0/0",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let other = match family {
+        Family::V4 => Family::V6,
+        Family::V6 => Family::V4,
+    };
+    Some((other, swapped))
 }
 
 /// Every rule id the backend currently reports.
@@ -394,6 +577,9 @@ pub fn current_ids(backend: Backend) -> Result<Vec<String>> {
             .collect(),
     })
 }
+
+#[cfg(test)]
+mod ufw_tests;
 
 #[cfg(test)]
 mod tests {
@@ -484,73 +670,6 @@ mod tests {
         assert_eq!(
             firewalld_remove_args(&p).unwrap(),
             vec!["--permanent", "--zone=public", "--remove-port=8080/tcp"]
-        );
-    }
-
-    fn ufw_rule(spec: &str) -> super::super::ufw::UfwRule {
-        // the generated line must target the chain the tuple's direction
-        // implies, or ufw's own parser (correctly) attaches nothing to it
-        let chain = if spec.ends_with(" out") {
-            "ufw-user-output"
-        } else {
-            "ufw-user-input"
-        };
-        let text = format!(
-            "### RULES ###\n### tuple ### {spec}\n-A {chain} -j ACCEPT\n### END RULES ###\n"
-        );
-        super::super::ufw::parse_user_rules(&text, super::super::ufw::Family::V4)
-            .rules
-            .pop()
-            .expect("parsed")
-    }
-
-    #[test]
-    fn ufw_delete_rebuilds_the_users_own_spec() {
-        let r = ufw_rule("allow tcp 5432 0.0.0.0/0 any 10.0.0.0/8 in");
-        assert_eq!(
-            ufw_delete_args(&r).unwrap(),
-            vec![
-                "--force",
-                "delete",
-                "allow",
-                "from",
-                "10.0.0.0/8",
-                "to",
-                "any",
-                "port",
-                "5432",
-                "proto",
-                "tcp"
-            ]
-        );
-    }
-
-    #[test]
-    fn ufw_delete_of_an_app_profile_rule_names_the_profile() {
-        let r = ufw_rule("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 SSH - in");
-        assert_eq!(
-            ufw_delete_args(&r).unwrap(),
-            vec!["--force", "delete", "allow", "SSH"]
-        );
-    }
-
-    #[test]
-    fn ufw_delete_keeps_the_direction() {
-        let r = ufw_rule("allow any 53 0.0.0.0/0 any 0.0.0.0/0 out");
-        let args = ufw_delete_args(&r).unwrap();
-        assert_eq!(args[2], "allow");
-        assert_eq!(args[3], "out");
-    }
-
-    #[test]
-    fn an_unconstrained_rule_still_gets_a_to_clause() {
-        // ufw refuses a delete with neither `to` nor `from`. Found by
-        // running the generated command against a real ufw, not by reading
-        // the manual.
-        let r = ufw_rule("allow tcp 8080 0.0.0.0/0 any 0.0.0.0/0 in");
-        assert_eq!(
-            ufw_delete_args(&r).unwrap(),
-            vec!["--force", "delete", "allow", "to", "any", "port", "8080", "proto", "tcp"]
         );
     }
 
