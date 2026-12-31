@@ -4874,7 +4874,13 @@ fn change_row(app: &App, ui: &mut egui::Ui, c: &super::PlannedChange) {
 }
 
 fn disable_reason(r: &super::RuleRow) -> String {
-    let hits = r.total_hits();
+    // an uncounted rule totals 0 too; stating that as a count is evidence
+    // that does not exist (#89)
+    let hits = if r.hits_known {
+        format!("{} hits in the audit window", r.total_hits())
+    } else {
+        "hits not measured".to_string()
+    };
     let flag = r
         .flags
         .first()
@@ -4886,7 +4892,7 @@ fn disable_reason(r: &super::RuleRow) -> String {
     } else {
         ""
     };
-    format!("{hits} hits in the audit window{listen}{flag}")
+    format!("{hits}{listen}{flag}")
 }
 
 fn pad20(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -4911,6 +4917,9 @@ mod escape_tests;
 
 #[cfg(test)]
 mod since_tests;
+
+#[cfg(test)]
+mod reason_tests;
 
 #[cfg(test)]
 mod tests {

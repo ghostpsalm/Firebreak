@@ -293,7 +293,7 @@ pub(crate) fn actions_catalog() -> &'static [QuickAction] {
                       in the entire collection window. Only trustworthy once collection has \
                       covered weekly/monthly activity — check \"Collecting since\" in the header.",
             effect: ActionEffect::Disable,
-            matcher: |r| inbound_allow(r) && r.total_hits() == 0,
+            matcher: |r| inbound_allow(r) && r.is_zero_hit(),
             needs_evidence: true,
         },
         QuickAction {
@@ -1618,6 +1618,9 @@ impl App {
 
 mod paint;
 mod renderer;
+
+#[cfg(test)]
+mod action_tests;
 
 #[cfg(test)]
 mod review_tests;
