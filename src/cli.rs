@@ -14,7 +14,7 @@
 //!   listing. `report --json` states it once, as `default_inbound`.
 
 use crate::pipeline::AnalysisResult;
-use crate::ui::RuleRow;
+use crate::ui::{Hits, RuleRow};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -72,16 +72,11 @@ fn listed<'a>(rows: &'a [RuleRow], filter: &RulesFilter) -> Vec<&'a RuleRow> {
         .filter(|r| !r.is_default_policy() && filter.keeps(r))
         .collect();
     out.sort_by(|a, b| {
-        hits(b)
-            .cmp(&hits(a))
+        b.total_hits()
+            .cmp(&a.total_hits())
             .then_with(|| a.rule.display_name.cmp(&b.rule.display_name))
     });
     out
-}
-
-/// Total hits if the rule was measured. `None` sorts below every count.
-fn hits(r: &RuleRow) -> Option<i64> {
-    r.hits_known.then(|| r.total_hits())
 }
 
 /// One rule per line, columns separated by two spaces and padded, so the
@@ -98,7 +93,8 @@ pub fn rules_text(rows: &[RuleRow], filter: &RulesFilter) -> String {
         let _ = writeln!(
             out,
             "{:>9}  {:<8}  {:<9}  {:<6}  {:<14}  {}",
-            hits(r).map_or_else(|| "?".to_string(), |h| h.to_string()),
+            r.total_hits()
+                .map_or_else(|| "?".to_string(), |h| h.to_string()),
             if r.rule.is_enabled() { "yes" } else { "no" },
             r.rule.direction,
             r.rule.action,
@@ -129,7 +125,15 @@ struct RuleJson<'a> {
 }
 
 fn rule_json(r: &RuleRow) -> RuleJson<'_> {
-    let usage = r.usage.as_ref().filter(|_| r.hits_known);
+    let (allow, block, last_seen) = match &r.hits {
+        Hits::Unmeasured => (None, None, None),
+        Hits::Measured(None) => (Some(0), Some(0), None),
+        Hits::Measured(Some(u)) => (
+            Some(u.allow_count),
+            Some(u.block_count),
+            u.last_seen.as_deref(),
+        ),
+    };
     RuleJson {
         name: &r.rule.name,
         display_name: &r.rule.display_name,
@@ -138,10 +142,10 @@ fn rule_json(r: &RuleRow) -> RuleJson<'_> {
         enabled: r.rule.is_enabled(),
         scope: &r.rule.profile,
         source: r.rule.source_label(),
-        hits: hits(r),
-        allow: r.hits_known.then(|| usage.map_or(0, |u| u.allow_count)),
-        block: r.hits_known.then(|| usage.map_or(0, |u| u.block_count)),
-        last_seen: usage.and_then(|u| u.last_seen.as_deref()),
+        hits: r.total_hits(),
+        allow,
+        block,
+        last_seen,
     }
 }
 
@@ -281,18 +285,20 @@ mod tests {
         RuleRow {
             target_enabled: rule.is_enabled(),
             target_scopes: crate::model::ScopeSet::default(),
-            usage: hits.filter(|h| *h > 0).map(|h| RuleUsage {
-                rule_id: rule.name.clone(),
-                allow_count: h,
-                last_seen: Some("2026-12-01T00:00:00Z".into()),
-                ..Default::default()
-            }),
+            hits: match hits {
+                None => Hits::Unmeasured,
+                Some(h) => Hits::Measured((h > 0).then(|| RuleUsage {
+                    rule_id: rule.name.clone(),
+                    allow_count: h,
+                    last_seen: Some("2026-12-01T00:00:00Z".into()),
+                    ..Default::default()
+                })),
+            },
             rule,
             flags: Vec::new(),
             seen_apps: Vec::new(),
             listening: Vec::new(),
             reviewed: crate::ui::ReviewState::No,
-            hits_known: hits.is_some(),
         }
     }
 

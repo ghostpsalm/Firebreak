@@ -19,12 +19,11 @@ pub(super) fn row(name: &str) -> RuleRow {
         target_enabled: rule.is_enabled(),
         target_scopes: crate::model::ScopeSet::from_rule(&rule, &vocab),
         rule,
-        usage: None,
+        hits: Hits::Measured(None),
         flags: Vec::new(),
         seen_apps: Vec::new(),
         listening: Vec::new(),
         reviewed: ReviewState::No,
-        hits_known: true,
     }
 }
 

@@ -148,24 +148,40 @@ pub fn export_csv(rows: &[ui::RuleRow], path: &Path) -> Result<()> {
         if r.is_default_policy() {
             continue;
         }
-        let (allow, block) = r
-            .usage
-            .as_ref()
-            .map(|u| (u.allow_count, u.block_count))
-            .unwrap_or((0, 0));
-        let prof = |name: &str| -> String {
-            r.usage
-                .as_ref()
-                .and_then(|u| u.by_profile.iter().find(|(p, _, _)| p == name))
-                .map(|(_, a, b)| format!("{a}/{b}"))
-                .unwrap_or_else(|| "0/0".into())
+        // An unmeasured rule leaves every count cell blank: a 0 there reads
+        // as "measured, never matched", which is the list rules get deleted
+        // from.
+        let count = |n: i64| n.to_string();
+        let (allow, block, domain, private, public, last, peers) = match &r.hits {
+            ui::Hits::Unmeasured => Default::default(),
+            ui::Hits::Measured(None) => (
+                count(0),
+                count(0),
+                "0/0".to_string(),
+                "0/0".to_string(),
+                "0/0".to_string(),
+                String::new(),
+                count(0),
+            ),
+            ui::Hits::Measured(Some(u)) => {
+                let prof = |name: &str| -> String {
+                    u.by_profile
+                        .iter()
+                        .find(|(p, _, _)| p == name)
+                        .map(|(_, a, b)| format!("{a}/{b}"))
+                        .unwrap_or_else(|| "0/0".into())
+                };
+                (
+                    count(u.allow_count),
+                    count(u.block_count),
+                    prof("Domain"),
+                    prof("Private"),
+                    prof("Public"),
+                    u.last_seen.clone().unwrap_or_default(),
+                    count(u.distinct_peers),
+                )
+            }
         };
-        let last = r
-            .usage
-            .as_ref()
-            .and_then(|u| u.last_seen.clone())
-            .unwrap_or_default();
-        let peers = r.usage.as_ref().map(|u| u.distinct_peers).unwrap_or(0);
         let line = [
             cell(&r.rule.name),
             cell(&r.rule.display_name),
@@ -180,13 +196,13 @@ pub fn export_csv(rows: &[ui::RuleRow], path: &Path) -> Result<()> {
                 _ => r.rule.source_label().to_string(),
             }),
             cell(if r.rule.is_enabled() { "True" } else { "False" }),
-            allow.to_string(),
-            block.to_string(),
-            cell(&prof("Domain")),
-            cell(&prof("Private")),
-            cell(&prof("Public")),
+            allow,
+            block,
+            cell(&domain),
+            cell(&private),
+            cell(&public),
             cell(&last),
-            peers.to_string(),
+            peers,
             cell(&r.seen_apps.join("; ")),
             cell(&r.listening.join("; ")),
         ]
@@ -644,16 +660,15 @@ fn build_rows(
             };
             ui::RuleRow {
                 rule,
-                usage,
+                // Windows ingests events: every rule's traffic is measured,
+                // even when the answer is none.
+                hits: ui::Hits::Measured(usage),
                 flags,
                 seen_apps,
                 listening,
                 target_enabled,
                 target_scopes,
                 reviewed: review,
-                // Windows ingests events: every rule's traffic is measured,
-                // even when the answer is none.
-                hits_known: true,
             }
         })
         .collect()
@@ -964,6 +979,9 @@ pub fn analyze(db_path: &Path, progress: &dyn Fn(&str)) -> Result<AnalysisResult
 }
 
 #[cfg(test)]
+mod export_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::default_policy::ProfileStance;
@@ -1114,7 +1132,9 @@ mod tests {
         let (stance, rows) = default_inbound_from(Some(&profiles));
         assert_eq!(stance.expect("a stance").headline, "Varies by profile");
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| !r.hits_known));
+        assert!(rows
+            .iter()
+            .all(|r| matches!(r.hits, crate::ui::Hits::Unmeasured)));
     }
 
     const RULE: &str = r#"{"Name":"{a}","DisplayName":"Remote Desktop","Description":null,

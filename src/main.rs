@@ -1590,11 +1590,10 @@ fn wfp_report_text(result: &pipeline::AnalysisResult) -> String {
 
     let _ = writeln!(out, "\n=== Used rules (most hits first) ===");
     for r in sorted.iter().rev() {
-        if let Some(u) = r
-            .usage
-            .as_ref()
-            .filter(|u| u.allow_count + u.block_count > 0)
-        {
+        if let ui::Hits::Measured(Some(u)) = &r.hits {
+            if u.allow_count + u.block_count == 0 {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "  {:>8} allow / {:>6} block  {}  last {}  apps: {}{}",
@@ -2167,12 +2166,11 @@ mod tests {
                     &crate::model::vocabulary(),
                 ),
                 rule,
-                usage: None,
+                hits: ui::Hits::Measured(None),
                 flags: Vec::new(),
                 seen_apps: Vec::new(),
                 listening: Vec::new(),
                 reviewed: ui::ReviewState::No,
-                hits_known: true,
             }
         }
 
@@ -2247,17 +2245,16 @@ mod tests {
                 "Domain: DefaultInboundAction is Block",
                 "everything else".into(),
             );
-            synthetic.usage = Some(crate::model::RuleUsage {
+            synthetic.hits = ui::Hits::Measured(Some(crate::model::RuleUsage {
                 allow_count: 7,
                 block_count: 11,
                 last_seen: Some("2026-09-20".into()),
                 ..Default::default()
-            });
+            }));
             synthetic.flags = vec![crate::model::BaselineFlag {
                 title: "wide open",
                 advice: "narrow it",
             }];
-            synthetic.hits_known = true;
 
             let text = crate::wfp_report_text(&result(
                 vec![row(rule("ssh", None)), synthetic],

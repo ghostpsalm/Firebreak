@@ -3085,7 +3085,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
             t::mono(11.5),
             if bnz { t::BLOCK() } else { t::DISABLED() },
         );
-        if let Some(u) = &r.usage {
+        if let super::Hits::Measured(Some(u)) = &r.hits {
             if !u.by_profile.is_empty() {
                 let hits_rect = col_rect(cols.hits, rect);
                 if ui.rect_contains_pointer(hits_rect) {
@@ -3117,16 +3117,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, ri: usize, rect: Rect, cols: &Cols, res
         }
 
         // last seen
-        // "never" is only true when we *watched* and saw nothing. A packet
-        // counter has no timestamps at all, so a rule with 143 hits and no
-        // last-seen must not be labelled never — it flatly contradicts its
-        // own hit count.
-        let (last_txt, last_col) = match r.usage.as_ref().and_then(|u| u.last_seen.as_deref()) {
-            Some(ls) => (time_util::relative(ls), t::SECONDARY()),
-            None if r.total_hits() > 0 => ("not recorded".to_string(), t::DISABLED()),
-            None if !r.hits_known => ("—".to_string(), t::DISABLED()),
-            None => ("never".to_string(), t::DISABLED()),
-        };
+        let (last_txt, last_col) = last_seen_cell(r);
         cell_text(
             ui.painter(),
             col_rect(cols.last, rect),
@@ -3334,14 +3325,34 @@ fn hits_ab(r: &super::RuleRow) -> (&'static str, &'static str) {
     ("", "")
 }
 fn hits_ab_parts(r: &super::RuleRow) -> (String, String, bool, bool) {
-    match &r.usage {
-        Some(u) => (
+    match &r.hits {
+        super::Hits::Measured(Some(u)) => (
             t::fmt_thousands(u.allow_count),
             t::fmt_thousands(u.block_count),
             u.allow_count == 0,
             u.block_count > 0,
         ),
-        None => ("0".into(), "0".into(), true, false),
+        super::Hits::Measured(None) | super::Hits::Unmeasured => {
+            ("0".into(), "0".into(), true, false)
+        }
+    }
+}
+
+/// "never" is only true when we *watched* and saw nothing. A packet
+/// counter has no timestamps at all, so a rule with 143 hits and no
+/// last-seen must not be labelled never — it flatly contradicts its
+/// own hit count.
+fn last_seen_cell(r: &super::RuleRow) -> (String, Color32) {
+    match &r.hits {
+        super::Hits::Unmeasured => ("—".to_string(), t::DISABLED()),
+        super::Hits::Measured(Some(u)) => match u.last_seen.as_deref() {
+            Some(ls) => (time_util::relative(ls), t::SECONDARY()),
+            None if u.allow_count + u.block_count > 0 => {
+                ("not recorded".to_string(), t::DISABLED())
+            }
+            None => ("never".to_string(), t::DISABLED()),
+        },
+        super::Hits::Measured(None) => ("never".to_string(), t::DISABLED()),
     }
 }
 
@@ -3646,7 +3657,11 @@ fn detail_panel(app: &mut App, ctx: &egui::Context) {
 
                     // evidence
                     ui.add_space(12.0);
-                    if let Some(u) = r.usage.as_ref().filter(|_| collected) {
+                    let measured = match &r.hits {
+                        super::Hits::Measured(Some(u)) if collected => Some(u),
+                        _ => None,
+                    };
+                    if let Some(u) = measured {
                         let total = u.allow_count + u.block_count;
                         pad_label(
                             ui,
@@ -4874,12 +4889,9 @@ fn change_row(app: &App, ui: &mut egui::Ui, c: &super::PlannedChange) {
 }
 
 fn disable_reason(r: &super::RuleRow) -> String {
-    // an uncounted rule totals 0 too; stating that as a count is evidence
-    // that does not exist (#89)
-    let hits = if r.hits_known {
-        format!("{} hits in the audit window", r.total_hits())
-    } else {
-        "hits not measured".to_string()
+    let hits = match r.total_hits() {
+        Some(n) => format!("{n} hits in the audit window"),
+        None => "hits not measured".to_string(),
     };
     let flag = r
         .flags
@@ -4939,6 +4951,32 @@ mod tests {
         portless.rule.protocol = None;
         portless.rule.local_port = None;
         assert_eq!(disable_reason(&portless), "0 hits in the audit window");
+    }
+
+    /// #93: "never" claims the rule was watched and nothing matched, so an
+    /// unmeasured rule reads "—" and a counted rule without timestamps reads
+    /// "not recorded".
+    #[test]
+    fn last_seen_says_never_only_for_a_measured_zero() {
+        let usage = |allow: i64| crate::model::RuleUsage {
+            rule_id: "Rule-A".into(),
+            allow_count: allow,
+            block_count: 0,
+            first_seen: None,
+            last_seen: None,
+            apps: Vec::new(),
+            distinct_peers: 0,
+            by_profile: Vec::new(),
+        };
+        let mut r = crate::ui::review_tests::row("Rule-A");
+        r.hits = crate::ui::Hits::Unmeasured;
+        assert_eq!(last_seen_cell(&r).0, "—");
+        r.hits = crate::ui::Hits::Measured(None);
+        assert_eq!(last_seen_cell(&r).0, "never");
+        r.hits = crate::ui::Hits::Measured(Some(usage(0)));
+        assert_eq!(last_seen_cell(&r).0, "never");
+        r.hits = crate::ui::Hits::Measured(Some(usage(143)));
+        assert_eq!(last_seen_cell(&r).0, "not recorded");
     }
 
     /// #68: a review window greys the box but keeps the source host's

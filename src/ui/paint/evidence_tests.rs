@@ -12,7 +12,7 @@ use crate::ui::AuditContext;
 /// A live window, auditing off, with the first rule open in the drawer.
 fn stopped_app(usage: Option<RuleUsage>, events_processed: u64) -> App {
     let mut r = row("Rule-mDNS");
-    r.usage = usage;
+    r.hits = crate::ui::Hits::Measured(usage);
     let mut app = App::new_ready(
         vec![r],
         AuditContext {

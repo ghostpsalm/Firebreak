@@ -9,10 +9,9 @@
 //! One mapping deserves stating plainly. Windows ingests *events*: a rule
 //! with no hits was measured and found idle. Linux reads *counters*, and a
 //! rule the backend could not count has no hits for an entirely different
-//! reason. Both would arrive at the UI as `usage: None`, so
-//! [`crate::ui::RuleRow::hits_known`] carries the distinction through —
-//! without it, every unmeasurable rule would appear in the zero-hit filter,
-//! which is the list the user works through deleting things.
+//! reason, so it arrives as [`crate::ui::Hits::Unmeasured`] rather than a
+//! zero measurement — otherwise every unmeasurable rule would appear in the
+//! zero-hit filter, which is the list the user works through deleting things.
 
 use anyhow::Result;
 use std::path::Path;
@@ -229,22 +228,24 @@ fn default_policy_row(
 }
 
 fn row_from(row: super::RuleUsageRow, reviewed: &Reviewed) -> RuleRow {
-    let hits_known = row.hits.is_some();
     // A counter counts packets the rule matched; whether that is traffic
     // allowed or traffic blocked is the rule's own verdict.
     let blocks = row.rule.action.eq_ignore_ascii_case("block");
-    let usage = row.hits.map(|hits| crate::model::RuleUsage {
-        rule_id: row.rule.name.clone(),
-        allow_count: if blocks { 0 } else { hits },
-        block_count: if blocks { hits } else { 0 },
-        // Counters carry no timestamps: we know a rule was matched, never
-        // when. Left empty rather than invented.
-        first_seen: None,
-        last_seen: None,
-        apps: Vec::new(),
-        distinct_peers: 0,
-        by_profile: Vec::new(),
-    });
+    let hits = match row.hits {
+        None => ui::Hits::Unmeasured,
+        Some(hits) => ui::Hits::Measured(Some(crate::model::RuleUsage {
+            rule_id: row.rule.name.clone(),
+            allow_count: if blocks { 0 } else { hits },
+            block_count: if blocks { hits } else { 0 },
+            // Counters carry no timestamps: we know a rule was matched, never
+            // when. Left empty rather than invented.
+            first_seen: None,
+            last_seen: None,
+            apps: Vec::new(),
+            distinct_peers: 0,
+            by_profile: Vec::new(),
+        })),
+    };
     let target_scopes = crate::model::ScopeSet::from_rule(&row.rule, &crate::model::vocabulary());
     RuleRow {
         flags: crate::baseline_checks::flags_for(&row.rule),
@@ -260,8 +261,7 @@ fn row_from(row: super::RuleUsageRow, reviewed: &Reviewed) -> RuleRow {
             None => ui::ReviewState::No,
         },
         rule: row.rule,
-        usage,
-        hits_known,
+        hits,
     }
 }
 
@@ -294,11 +294,10 @@ mod tests {
         assert!(r.is_default_policy());
         assert!(!r.rule.is_editable(), "nothing here can be changed");
         assert!(
-            !r.hits_known,
+            matches!(r.hits, ui::Hits::Unmeasured),
             "counters sit after the verdict and never see rejected traffic, so its \
              hits are unknown — not zero, which would list it as a disable candidate"
         );
-        assert_eq!(r.usage.as_ref().map(|u| u.allow_count), None);
         assert_eq!(r.rule.action, "Reject");
     }
 
@@ -336,32 +335,38 @@ mod tests {
         }
     }
 
+    fn measured(r: &RuleRow) -> &crate::model::RuleUsage {
+        match &r.hits {
+            ui::Hits::Measured(Some(u)) => u,
+            _ => panic!("expected a counted rule"),
+        }
+    }
+
     #[test]
     fn an_uncounted_rule_is_not_a_zero_hit_rule() {
-        // The whole reason hits_known exists. Both of these reach the UI
-        // with usage: None; only one of them is a disable candidate.
+        // Only one of these is a disable candidate.
         let unknown = row_from_test(row("a", "Allow", None));
         let idle = row_from_test(row("b", "Allow", Some(0)));
-        assert!(!unknown.hits_known);
-        assert!(idle.hits_known);
-        assert_eq!(unknown.total_hits(), 0);
-        assert_eq!(idle.total_hits(), 0);
+        assert_eq!(unknown.total_hits(), None);
+        assert_eq!(idle.total_hits(), Some(0));
+        assert!(!unknown.is_zero_hit());
+        assert!(idle.is_zero_hit());
     }
 
     #[test]
     fn a_blocking_rules_counter_is_blocked_traffic() {
         let allow = row_from_test(row("a", "Allow", Some(7)));
         let block = row_from_test(row("b", "Block", Some(7)));
-        assert_eq!(allow.usage.as_ref().unwrap().allow_count, 7);
-        assert_eq!(allow.usage.as_ref().unwrap().block_count, 0);
-        assert_eq!(block.usage.as_ref().unwrap().block_count, 7);
-        assert_eq!(block.usage.as_ref().unwrap().allow_count, 0);
+        assert_eq!(measured(&allow).allow_count, 7);
+        assert_eq!(measured(&allow).block_count, 0);
+        assert_eq!(measured(&block).block_count, 7);
+        assert_eq!(measured(&block).allow_count, 0);
     }
 
     #[test]
     fn counters_carry_no_timestamps_so_none_are_invented() {
         let r = row_from_test(row("a", "Allow", Some(3)));
-        let u = r.usage.unwrap();
+        let u = measured(&r);
         assert_eq!(u.first_seen, None);
         assert_eq!(u.last_seen, None);
     }
@@ -454,7 +459,7 @@ mod tests {
             Some(crate::model::RuleInfo::SOURCE_TYPE_DEFAULT)
         );
         assert!(
-            !r.hits_known,
+            matches!(r.hits, ui::Hits::Unmeasured),
             "counters sit after the verdict, so zero here would read as \
              \"measured, never matched\" and list the host's default deny as \
              a disable candidate"

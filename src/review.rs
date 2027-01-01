@@ -302,21 +302,23 @@ pub fn to_result(b: ReviewBundle) -> crate::pipeline::AnalysisResult {
             crate::ui::RuleRow {
                 target_enabled: rule.is_enabled(),
                 target_scopes: crate::model::ScopeSet::from_rule(rule, &b.vocabulary),
-                usage: hits.map(|hits| crate::model::RuleUsage {
-                    rule_id: rule.name.clone(),
-                    allow_count: if blocks { 0 } else { hits },
-                    block_count: if blocks { hits } else { 0 },
-                    first_seen: None,
-                    last_seen: None,
-                    apps: Vec::new(),
-                    distinct_peers: 0,
-                    by_profile: Vec::new(),
-                }),
+                hits: match hits {
+                    None => crate::ui::Hits::Unmeasured,
+                    Some(hits) => crate::ui::Hits::Measured(Some(crate::model::RuleUsage {
+                        rule_id: rule.name.clone(),
+                        allow_count: if blocks { 0 } else { hits },
+                        block_count: if blocks { hits } else { 0 },
+                        first_seen: None,
+                        last_seen: None,
+                        apps: Vec::new(),
+                        distinct_peers: 0,
+                        by_profile: Vec::new(),
+                    })),
+                },
                 flags: crate::baseline_checks::flags_for(rule),
                 seen_apps: Vec::new(),
                 listening: t.map(|t| t.listening.clone()).unwrap_or_default(),
                 reviewed: crate::ui::ReviewState::No,
-                hits_known: hits.is_some(),
                 rule: rule.clone(),
             }
         })
@@ -374,7 +376,7 @@ fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String
     let rows = &result.rows;
     let (idle, rest): (Vec<_>, Vec<_>) = rows
         .iter()
-        .filter(|r| r.hits_known && r.total_hits() == 0)
+        .filter(|r| r.total_hits() == Some(0))
         .partition(|r| !r.listening.is_empty());
     // "Nothing listening" is only a finding for a rule with a port to check;
     // for a portless one it would be a claim about nothing (#73).
@@ -431,10 +433,13 @@ fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String
         }
     }
 
-    let mut matched: Vec<_> = rows.iter().filter(|r| r.total_hits() > 0).collect();
-    matched.sort_by_key(|r| std::cmp::Reverse(r.total_hits()));
+    let mut matched: Vec<_> = rows
+        .iter()
+        .filter_map(|r| r.total_hits().filter(|n| *n > 0).map(|n| (n, r)))
+        .collect();
+    matched.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
     let _ = writeln!(out, "\n=== Matched (most first) ===");
-    for r in matched {
+    for (n, r) in matched {
         let listening = if r.listening.is_empty() {
             String::new()
         } else {
@@ -443,7 +448,7 @@ fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String
         let _ = writeln!(
             out,
             "  {:>12}  {}{listening}",
-            format!("{} packets", r.total_hits()),
+            format!("{n} packets"),
             r.rule.display_name
         );
     }
@@ -451,7 +456,10 @@ fn report_text(result: &crate::pipeline::AnalysisResult, source: &str) -> String
     // Unknown is not zero, and it gets its own section for exactly that
     // reason — folding these into the list above would invite deleting a
     // rule nobody ever measured.
-    let unknown: Vec<_> = rows.iter().filter(|r| !r.hits_known).collect();
+    let unknown: Vec<_> = rows
+        .iter()
+        .filter(|r| matches!(r.hits, crate::ui::Hits::Unmeasured))
+        .collect();
     if !unknown.is_empty() || !result.unmatched.is_empty() {
         let _ = writeln!(
             out,
@@ -535,13 +543,12 @@ mod tests {
             .find(|r| r.rule.name == "uncountable")
             .unwrap();
 
-        assert!(counted.hits_known);
-        assert_eq!(counted.total_hits(), 463);
+        assert_eq!(counted.total_hits(), Some(463));
+        assert_eq!(unknown.total_hits(), None);
         assert!(
-            !unknown.hits_known,
+            matches!(unknown.hits, crate::ui::Hits::Unmeasured),
             "an uncounted rule must not present as measured"
         );
-        assert!(unknown.usage.is_none());
     }
 
     /// The reviewing machine's zones are not the collecting machine's. The

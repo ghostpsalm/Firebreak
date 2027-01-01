@@ -122,13 +122,12 @@ pub fn row(
         target_enabled: true,
         target_scopes: crate::model::ScopeSet::from_rule(&rule, &crate::model::vocabulary()),
         rule,
-        usage: None,
+        // never "zero hits": nothing counts traffic the firewall refused
+        hits: crate::ui::Hits::Unmeasured,
         flags: Vec::new(),
         seen_apps: Vec::new(),
         listening: Vec::new(),
         reviewed: crate::ui::ReviewState::No,
-        // never "zero hits": nothing counts traffic the firewall refused
-        hits_known: false,
     }
 }
 

@@ -419,14 +419,13 @@ pub fn run() -> Result<()> {
             };
             ui::RuleRow {
                 rule,
-                usage,
+                hits: ui::Hits::Measured(usage),
                 flags,
                 seen_apps: apps.into_iter().map(Into::into).collect(),
                 listening,
                 target_enabled,
                 target_scopes,
                 reviewed,
-                hits_known: true,
             }
         })
         .collect();

@@ -116,8 +116,8 @@ both platforms.
 - **The synthetic row is not a rule**, and `RuleSource::DefaultPolicy` is
   what enforces that: no checkbox, no review circle, no scope chips, and
   excluded from plans, quick actions, the zero-hit list, the CSV export and
-  the rule count. `hits_known` is false — counters sit *after* the firewall's
-  verdict, so refused traffic is counted nowhere, and zero would read as
+  the rule count. `hits` is `Hits::Unmeasured` — counters sit *after* the
+  firewall's verdict, so refused traffic is counted nowhere, and zero would read as
   "measured, never matched". The `--no-ui` report excludes it from **every**
   rule section rather than just the one it broke (`main::wfp_report_text`):
   the filter is on the row set the whole function reads, so the next section

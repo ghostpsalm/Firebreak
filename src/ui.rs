@@ -32,7 +32,7 @@ const PAGE_PAD: f32 = 14.0;
 
 pub struct RuleRow {
     pub rule: RuleInfo,
-    pub usage: Option<RuleUsage>,
+    pub hits: Hits,
     pub flags: Vec<BaselineFlag>,
     pub seen_apps: Vec<String>,
     pub listening: Vec<String>,
@@ -40,11 +40,18 @@ pub struct RuleRow {
     /// intended scope (edited via the scope chips)
     pub target_scopes: crate::model::ScopeSet,
     pub reviewed: ReviewState,
-    /// Whether this rule's traffic was actually measured. False means the
-    /// backend could not count it — a firewalld rich rule, an nft rule with
-    /// no counter. It must never render or filter as "zero hits", because
-    /// zero invites deleting the rule and unknown does not.
-    pub hits_known: bool,
+}
+
+/// What is known about a rule's traffic. There is deliberately no default
+/// and no way to read `Unmeasured` as a number: a rule the backend could
+/// not count — a firewalld rich rule, an nft rule with no counter — must
+/// never render, filter or export as zero hits, because zero invites
+/// deleting the rule and unknown does not.
+pub enum Hits {
+    Unmeasured,
+    /// Measured. `None` is a rule with no usage recorded at all: a Windows
+    /// rule with no events in the store, or the first-run preview.
+    Measured(Option<RuleUsage>),
 }
 
 /// User attestation state for a rule. `Stale` = it was reviewed, but the
@@ -70,18 +77,20 @@ impl ReviewState {
 }
 
 impl RuleRow {
-    pub fn total_hits(&self) -> i64 {
-        self.usage
-            .as_ref()
-            .map(|u| u.allow_count + u.block_count)
-            .unwrap_or(0)
+    /// `None` when the rule was not measured, never 0.
+    pub fn total_hits(&self) -> Option<i64> {
+        match &self.hits {
+            Hits::Unmeasured => None,
+            Hits::Measured(None) => Some(0),
+            Hits::Measured(Some(u)) => Some(u.allow_count + u.block_count),
+        }
     }
     /// A genuine disable candidate: measured, never matched, and something
     /// Firebreak could actually switch off. A rule nobody counted is not
     /// zero-hit but unknown; a WFP filter is not a rule at all, so neither
     /// belongs in the list a user works through deleting things from.
     pub(crate) fn is_zero_hit(&self) -> bool {
-        self.hits_known && self.rule.is_editable() && self.total_hits() == 0
+        self.rule.is_editable() && self.total_hits() == Some(0)
     }
     /// The synthetic catch-all row, which is not a rule: it must not be
     /// counted as one, staged, applied, exported or sorted among them.
@@ -917,16 +926,15 @@ impl App {
     /// and the drawer both read (#67). Windows rows carry everything kept in
     /// the store, including evidence from before a Stop, while
     /// `events_processed` only counts this run; Linux and bundle rows carry
-    /// `Some(0)` for a measured rule. Asking either alone let the header say
+    /// a zero measurement for a measured rule. Asking either alone let the header say
     /// "never collected" over a drawer count, or the drawer show a measured
     /// zero with nothing measured behind it.
     pub(crate) fn evidence_collected(&self) -> bool {
         self.ctx_info.events_processed > 0
-            || self.rows.iter().any(|r| {
-                r.usage
-                    .as_ref()
-                    .is_some_and(|u| u.allow_count + u.block_count > 0)
-            })
+            || self
+                .rows
+                .iter()
+                .any(|r| r.total_hits().is_some_and(|n| n > 0))
     }
 
     /// The bundle being reviewed, if this is a review window.
@@ -1145,7 +1153,9 @@ impl App {
                 app.phase = Phase::NeedsEnable;
                 app.ctx_info.auditing_active = false;
                 for r in &mut app.rows {
-                    r.usage = None;
+                    if let Hits::Measured(u) = &mut r.hits {
+                        *u = None;
+                    }
                     r.target_enabled = r.rule.is_enabled();
                 }
             }
@@ -1590,9 +1600,11 @@ impl App {
                 Sort::Source => ra.rule.source_label().cmp(&rb.rule.source_label()),
                 Sort::Hits => ra.total_hits().cmp(&rb.total_hits()),
                 Sort::LastSeen => {
-                    let la = ra.usage.as_ref().and_then(|u| u.last_seen.clone());
-                    let lb = rb.usage.as_ref().and_then(|u| u.last_seen.clone());
-                    la.cmp(&lb)
+                    let last = |r: &RuleRow| match &r.hits {
+                        Hits::Measured(Some(u)) => u.last_seen.clone(),
+                        Hits::Measured(None) | Hits::Unmeasured => None,
+                    };
+                    last(ra).cmp(&last(rb))
                 }
                 Sort::Apps => ra
                     .seen_apps
@@ -2109,12 +2121,11 @@ mod tests {
             target_enabled: rule.is_enabled(),
             target_scopes: crate::model::ScopeSet::from_rule(&rule, &crate::model::vocabulary()),
             rule,
-            usage: None,
+            hits: Hits::Measured(None),
             flags: Vec::new(),
             seen_apps: Vec::new(),
             listening: Vec::new(),
             reviewed: ReviewState::No,
-            hits_known: true,
         }
     }
 

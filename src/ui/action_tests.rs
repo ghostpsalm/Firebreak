@@ -6,9 +6,11 @@ use super::review_tests::row;
 use super::*;
 
 /// A live window with auditing on over one LLMNR-matching inbound allow row.
-fn live_app(hits_known: bool) -> App {
+fn live_app(measured: bool) -> App {
     let mut r = row("Rule-A");
-    r.hits_known = hits_known;
+    if !measured {
+        r.hits = Hits::Unmeasured;
+    }
     App::new_ready(
         vec![r],
         AuditContext {
